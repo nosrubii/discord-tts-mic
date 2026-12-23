@@ -810,17 +810,35 @@ class ApiSettingsDialog(ThemedModalDialog):
         oai_card.pack(fill="x", padx=18, pady=(0, 10))
         oai = oai_card.inner
 
-        tk.Label(oai, text="OpenAI TTS", bg=t["surface"], fg=t["accent"], font=FONTS["semibold"]).pack(anchor="w", pady=(0, 8))
+        tk.Label(oai, text="OpenAI TTS", bg=t["surface"], fg=t.get("accent_text", t["accent"]), font=FONTS["semibold"]).pack(anchor="w", pady=(0, 8))
 
         oai_key_row = tk.Frame(oai, bg=t["surface"])
         oai_key_row.pack(fill="x", pady=3)
         tk.Label(oai_key_row, text="API Key", width=10, anchor="w", bg=t["surface"], fg=t["muted"], font=FONTS["regular"]).pack(side="left")
         self.oai_key_var = tk.StringVar(value=config.get("openai_api_key", ""))
         self.oai_key_entry = tk.Entry(
-            oai_key_row, textvariable=self.oai_key_var, show="*", bg=t["surface_alt"], fg=t["text"], insertbackground=t["accent"], relief="flat"
+            oai_key_row,
+            textvariable=self.oai_key_var,
+            show="*",
+            bg=t["surface_alt"],
+            fg=t["text"],
+            insertbackground=t["accent"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            highlightcolor=t["accent"],
         )
         self.oai_key_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
-        _make_btn(oai_key_row, "👁", lambda: self._toggle_show(self.oai_key_entry), t, parent_bg=t["surface"], padx=8, pady=3).pack(side="right")
+        self.oai_toggle_btn = _make_btn(
+            oai_key_row,
+            "Ver",
+            lambda: self._toggle_show(self.oai_key_entry, self.oai_toggle_btn),
+            t,
+            parent_bg=t["surface"],
+            padx=10,
+            pady=3,
+        )
+        self.oai_toggle_btn.pack(side="right")
 
         oai_opt_row = tk.Frame(oai, bg=t["surface"])
         oai_opt_row.pack(fill="x", pady=(8, 2))
@@ -872,7 +890,7 @@ class ApiSettingsDialog(ThemedModalDialog):
         el_card.pack(fill="x", padx=18, pady=(0, 10))
         el = el_card.inner
 
-        tk.Label(el, text="ElevenLabs (Voice Design & Clones)", bg=t["surface"], fg=t["accent"], font=FONTS["semibold"]).pack(
+        tk.Label(el, text="ElevenLabs (Voice Design & Clones)", bg=t["surface"], fg=t.get("accent_text", t["accent"]), font=FONTS["semibold"]).pack(
             anchor="w", pady=(0, 8)
         )
 
@@ -881,17 +899,43 @@ class ApiSettingsDialog(ThemedModalDialog):
         tk.Label(el_key_row, text="API Key", width=10, anchor="w", bg=t["surface"], fg=t["muted"], font=FONTS["regular"]).pack(side="left")
         self.el_key_var = tk.StringVar(value=config.get("elevenlabs_api_key", ""))
         self.el_key_entry = tk.Entry(
-            el_key_row, textvariable=self.el_key_var, show="*", bg=t["surface_alt"], fg=t["text"], insertbackground=t["accent"], relief="flat"
+            el_key_row,
+            textvariable=self.el_key_var,
+            show="*",
+            bg=t["surface_alt"],
+            fg=t["text"],
+            insertbackground=t["accent"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            highlightcolor=t["accent"],
         )
         self.el_key_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
-        _make_btn(el_key_row, "👁", lambda: self._toggle_show(self.el_key_entry), t, parent_bg=t["surface"], padx=8, pady=3).pack(side="right")
+        self.el_toggle_btn = _make_btn(
+            el_key_row,
+            "Ver",
+            lambda: self._toggle_show(self.el_key_entry, self.el_toggle_btn),
+            t,
+            parent_bg=t["surface"],
+            padx=10,
+            pady=3,
+        )
+        self.el_toggle_btn.pack(side="right")
 
         el_vid_row = tk.Frame(el, bg=t["surface"])
         el_vid_row.pack(fill="x", pady=5)
         tk.Label(el_vid_row, text="Voice ID", width=10, anchor="w", bg=t["surface"], fg=t["muted"], font=FONTS["regular"]).pack(side="left")
         self.el_vid_var = tk.StringVar(value=config.get("elevenlabs_voice_id", ""))
         tk.Entry(
-            el_vid_row, textvariable=self.el_vid_var, bg=t["surface_alt"], fg=t["text"], insertbackground=t["accent"], relief="flat"
+            el_vid_row,
+            textvariable=self.el_vid_var,
+            bg=t["surface_alt"],
+            fg=t["text"],
+            insertbackground=t["accent"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t["border"],
+            highlightcolor=t["accent"],
         ).pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
         self.load_el_btn = _make_btn(
             el_vid_row, "↻ Carregar vozes", self._load_eleven_voices, t, parent_bg=t["surface"], kind="accent", padx=10, pady=4
@@ -962,8 +1006,11 @@ class ApiSettingsDialog(ThemedModalDialog):
         _make_btn(footer, "Salvar", self._save, t, kind="accent", bold=True).pack(side="right")
 
     @staticmethod
-    def _toggle_show(entry: tk.Entry):
-        entry.config(show="" if entry.cget("show") == "*" else "*")
+    def _toggle_show(entry: tk.Entry, btn=None):
+        showing_hidden = entry.cget("show") == "*"
+        entry.config(show="" if showing_hidden else "*")
+        if btn is not None and hasattr(btn, "set_text"):
+            btn.set_text("Ocultar" if showing_hidden else "Ver")
 
     def _load_eleven_voices(self):
         api_key = self.el_key_var.get().strip()
