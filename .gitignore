@@ -1,0 +1,23 @@
+# Secrets & local configuration
+config.json
+.env
+*.key
+
+# Python environments & cache
+.venv/
+.venv_clone/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches, models & heavy local assets
+.song_cache/
+.tts_cache/
+models/
+voicestudio_backend/
+sounds/
+cloned_voices/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
