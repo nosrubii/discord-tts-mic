@@ -5,10 +5,12 @@ if exist "discord-ai-mic.exe" (
     start "" "discord-ai-mic.exe"
 ) else if exist "tauri-app\src-tauri\target\release\discord-ai-mic.exe" (
     start "" "tauri-app\src-tauri\target\release\discord-ai-mic.exe"
-) else if exist ".venv\Scripts\pythonw.exe" (
-    start "" ".venv\Scripts\pythonw.exe" "discord_tts_mic.py"
-) else if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" "discord_tts_mic.py"
 ) else (
-    python "discord_tts_mic.py"
+    echo [ERRO] discord-ai-mic.exe nao encontrado.
+    echo Baixe o executavel na pagina de Releases do GitHub:
+    echo   https://github.com/nosrubii/discord-tts-mic/releases/latest
+    echo E coloque-o nesta pasta, ou compile com "cargo build --release".
+    echo.
+    pause
+    exit /b 1
 )
