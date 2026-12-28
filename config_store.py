@@ -1,9 +1,13 @@
 import json
 import os
 import re
+import threading
 
 import numpy as np
 import soundfile as sf
+
+
+_CONFIG_LOCK = threading.RLock()
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -95,10 +99,14 @@ DEFAULT_CONFIG = {
     "input_device": "",
     "monitor_enabled": True,
     "stt_auto_silence": True,
+    "stt_realtime": False,
     "engine": "edge",
     "voice": "pt-BR-AntonioNeural",
     "kokoro_voice": "pm_alex",
     "clone_voice": "",
+    "clone_language": "auto",
+    "clone_num_steps": 16,
+    "clone_ptbr_accents": True,
     "openai_voice": "coral",
     "openai_model": "gpt-4o-mini-tts",
     "openai_api_key": "",
@@ -110,6 +118,7 @@ DEFAULT_CONFIG = {
     "rate": 5,
     "pitch": 0,
     "volume": 100,
+    "link_rate_pitch": False,
     "soundboard_volume": 85,
     "interrupt_mode": True,
     "slang_enabled": True,
@@ -122,6 +131,10 @@ DEFAULT_CONFIG = {
     "quick_hotkey_mode": "Ctrl+Alt+1..0",
     "quick_hotkeys": list(DEFAULT_QUICK_HOTKEYS),
     "radial_hotkey": "Alt+R",
+    "radial_confirm_button": "left",
+    "radial_selection_mode": "cursor",
+    "radial_auto_game_mode": True,
+    "radial_items": [],
     "quick_overlay_hotkey": "Alt+T",
     "quick_overlay_auto_hide": True,
     "starter_sounds_seeded": False,
@@ -129,21 +142,36 @@ DEFAULT_CONFIG = {
     "stop_hotkey": "Esc",
     "quick_phrases": list(DEFAULT_QUICK_PHRASES),
     "sound_order": [],
+    "sound_categories": {},
+    "minimize_to_tray": True,
+    "autostart_enabled": False,
+    "voice_effect": "none",
+    "auto_normalize_lufs": False,
+    "stt_push_to_talk": False,
+    "clone_prewarm": False,
+    "onboarding_done": False,
+    "voice_presets": [],
+    "sound_hotkeys": {},
+    "sound_favorites": [],
+    "sound_tags": {},
     "slang_dict": dict(DEFAULT_SLANG),
 }
 
 
 def load_config() -> dict:
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            if isinstance(saved, dict):
-                for k, v in saved.items():
-                    cfg[k] = v
-        except Exception:
-            pass
+    with _CONFIG_LOCK:
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        saved_keys = set()
+        if os.path.exists(CONFIG_PATH):
+            try:
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                if isinstance(saved, dict):
+                    saved_keys = set(saved.keys())
+                    for k, v in saved.items():
+                        cfg[k] = v
+            except Exception:
+                pass
     if not isinstance(cfg.get("quick_phrases"), list) or not cfg["quick_phrases"]:
         cfg["quick_phrases"] = list(DEFAULT_QUICK_PHRASES)
 
@@ -168,14 +196,60 @@ def load_config() -> dict:
         qhk.append("Desativado")
     cfg["quick_hotkeys"] = qhk
 
-    if not isinstance(cfg.get("dictate_hotkey"), str) or not cfg["dictate_hotkey"].strip():
+    if "dictate_hotkey" not in saved_keys or not isinstance(cfg.get("dictate_hotkey"), str):
         cfg["dictate_hotkey"] = "Ctrl+M"
-    if not isinstance(cfg.get("stop_hotkey"), str) or not cfg["stop_hotkey"].strip():
+    if "stop_hotkey" not in saved_keys or not isinstance(cfg.get("stop_hotkey"), str):
         cfg["stop_hotkey"] = "Esc"
-    if not isinstance(cfg.get("quick_overlay_hotkey"), str) or not cfg["quick_overlay_hotkey"].strip():
+    if "quick_overlay_hotkey" not in saved_keys or not isinstance(cfg.get("quick_overlay_hotkey"), str):
         cfg["quick_overlay_hotkey"] = "Alt+T"
+    if "radial_hotkey" not in saved_keys or not isinstance(cfg.get("radial_hotkey"), str):
+        cfg["radial_hotkey"] = "Alt+R"
+    mode = str(cfg.get("radial_selection_mode", "cursor")).strip().lower()
+    cfg["radial_selection_mode"] = mode if mode in ("cursor", "analog") else "cursor"
+    if "radial_auto_game_mode" not in cfg:
+        cfg["radial_auto_game_mode"] = True
+    else:
+        cfg["radial_auto_game_mode"] = bool(cfg.get("radial_auto_game_mode", True))
+    raw_radial_items = cfg.get("radial_items")
+    if not isinstance(raw_radial_items, list):
+        cfg["radial_items"] = []
+    else:
+        clean_radial: list = []
+        for entry in raw_radial_items:
+            if not isinstance(entry, dict):
+                continue
+            kind = str(entry.get("kind", "empty")).strip().lower()
+            if kind not in ("sound", "phrase", "empty"):
+                kind = "empty"
+            item: dict = {"kind": kind}
+            if entry.get("sound_name") is not None:
+                item["sound_name"] = str(entry["sound_name"])
+            if entry.get("phrase") is not None:
+                item["phrase"] = str(entry["phrase"])
+            if entry.get("label") is not None:
+                item["label"] = str(entry["label"])
+            clean_radial.append(item)
+            if len(clean_radial) >= 8:
+                break
+        cfg["radial_items"] = clean_radial
+    if "global_hotkey" not in saved_keys or not isinstance(cfg.get("global_hotkey"), str):
+        cfg["global_hotkey"] = "Ctrl+Shift+Espaço"
+    if "link_rate_pitch" not in cfg:
+        cfg["link_rate_pitch"] = False
     if "quick_overlay_auto_hide" not in cfg:
         cfg["quick_overlay_auto_hide"] = True
+    if "stt_realtime" not in cfg:
+        cfg["stt_realtime"] = False
+    if not isinstance(cfg.get("clone_language"), str) or not cfg["clone_language"].strip():
+        cfg["clone_language"] = "auto"
+    try:
+        cfg["clone_num_steps"] = max(8, min(64, int(cfg.get("clone_num_steps", 16))))
+    except Exception:
+        cfg["clone_num_steps"] = 16
+    if "clone_ptbr_accents" not in cfg:
+        cfg["clone_ptbr_accents"] = True
+    else:
+        cfg["clone_ptbr_accents"] = bool(cfg["clone_ptbr_accents"])
     if "starter_sounds_seeded" not in cfg:
         cfg["starter_sounds_seeded"] = False
 
@@ -183,17 +257,65 @@ def load_config() -> dict:
         cfg["sound_order"] = []
     else:
         cfg["sound_order"] = [str(x) for x in cfg["sound_order"] if str(x).strip()]
-    if not isinstance(cfg.get("slang_dict"), dict):
+    raw_cats = cfg.get("sound_categories")
+    if not isinstance(raw_cats, dict):
+        cfg["sound_categories"] = {}
+    else:
+        clean_cats: dict = {}
+        for k, v in raw_cats.items():
+            key_s = str(k).strip().lower()
+            val_s = str(v).strip().lower()
+            if key_s and val_s in ("imported", "ai_cover", "recording"):
+                clean_cats[key_s] = val_s
+        cfg["sound_categories"] = clean_cats
+    cfg["minimize_to_tray"] = True if "minimize_to_tray" not in cfg else bool(cfg.get("minimize_to_tray", True))
+    cfg["autostart_enabled"] = bool(cfg.get("autostart_enabled", False))
+    ve = str(cfg.get("voice_effect", "none") or "none").strip().lower()
+    cfg["voice_effect"] = ve if ve in ("none", "radio", "reverb", "robot", "megaphone", "phone") else "none"
+    cfg["auto_normalize_lufs"] = bool(cfg.get("auto_normalize_lufs", False))
+    cfg["stt_push_to_talk"] = bool(cfg.get("stt_push_to_talk", False))
+    cfg["clone_prewarm"] = bool(cfg.get("clone_prewarm", False))
+    cfg["onboarding_done"] = bool(cfg.get("onboarding_done", False))
+    if not isinstance(cfg.get("voice_presets"), list):
+        cfg["voice_presets"] = []
+    else:
+        cfg["voice_presets"] = [p for p in cfg["voice_presets"] if isinstance(p, dict)]
+    if not isinstance(cfg.get("sound_hotkeys"), dict):
+        cfg["sound_hotkeys"] = {}
+    else:
+        cfg["sound_hotkeys"] = {str(k): str(v) for k, v in cfg["sound_hotkeys"].items() if str(k).strip()}
+    if not isinstance(cfg.get("sound_favorites"), list):
+        cfg["sound_favorites"] = []
+    else:
+        cfg["sound_favorites"] = [str(x) for x in cfg["sound_favorites"] if str(x).strip()]
+    if not isinstance(cfg.get("sound_tags"), dict):
+        cfg["sound_tags"] = {}
+    else:
+        clean_tags: dict = {}
+        for k, v in cfg["sound_tags"].items():
+            ks = str(k).strip()
+            if ks and isinstance(v, list):
+                clean_tags[ks] = [str(t).strip() for t in v if str(t).strip()]
+        cfg["sound_tags"] = clean_tags
+    if "slang_dict" not in saved_keys or not isinstance(cfg.get("slang_dict"), dict):
         cfg["slang_dict"] = dict(DEFAULT_SLANG)
     return cfg
 
 
 def save_config(data: dict) -> None:
-    try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    with _CONFIG_LOCK:
+        tmp_path = f"{CONFIG_PATH}.tmp.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+            os.replace(tmp_path, CONFIG_PATH)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 _LAUGH_RE = re.compile(r"(?<!\w)(?:k{3,}|(?:rs){2,}|(?:hue){2,}|(?:hua){2,})(?!\w)", re.IGNORECASE)

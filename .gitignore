@@ -15,9 +15,30 @@ __pycache__/
 .tts_cache/
 models/
 voicestudio_backend/
+seed_vc_backend/
 sounds/
 cloned_voices/
 
 # OS / IDE
 .DS_Store
 Thumbs.db
+
+# AI assistant / local workspace metadata
+.agent/
+.claude/
+.dsh/
+.gemini/
+
+# Model checkpoints & personal root audio files
+checkpoints/
+/*.wav
+/*.mp3
+/*.m4a
+/*.ogg
+/*.flac
+
+# Tauri / Vite / Rust build outputs
+tauri-app/node_modules/
+tauri-app/dist/
+tauri-app/src-tauri/target/
+tauri-app/src-tauri/gen/

@@ -405,7 +405,10 @@ async def synthesize_speech(
         if not speaker_ref:
             raise ValueError("Importe um áudio ou clique em 'Clonar p/ VoiceStudio' primeiro.")
         mtime = int(os.path.getmtime(speaker_ref)) if os.path.isfile(speaker_ref) else 0
-        voice_id = f"vs1:{os.path.basename(speaker_ref)}:{mtime}"
+        c_lang = str(config.get("clone_language") or "auto").strip().lower()
+        c_steps = max(8, min(64, int(config.get("clone_num_steps") or 16)))
+        c_acc = int(bool(config.get("clone_ptbr_accents", True)))
+        voice_id = f"vs1:{os.path.basename(speaker_ref)}:{mtime}:{c_lang}:{c_steps}:{c_acc}"
     elif engine == "openai":
         voice_id = f"{config.get('openai_model', 'gpt-4o-mini-tts')}:{config.get('openai_voice', 'coral')}"
     elif engine == "elevenlabs":
@@ -432,7 +435,19 @@ async def synthesize_speech(
             speaker_ref = resolve_cloned_voice_path(config.get("clone_voice", ""))
             if not speaker_ref:
                 raise ValueError("Importe um áudio ou clique em 'Clonar p/ VoiceStudio' primeiro.")
-            raw = await asyncio.to_thread(synthesize_cloned_voice, text, speaker_ref, rate, stop_event)
+            c_lang = str(config.get("clone_language") or "auto").strip().lower()
+            c_steps = max(8, min(64, int(config.get("clone_num_steps") or 16)))
+            c_acc = bool(config.get("clone_ptbr_accents", True))
+            raw = await asyncio.to_thread(
+                synthesize_cloned_voice,
+                text,
+                speaker_ref,
+                rate,
+                stop_event,
+                c_lang,
+                c_steps,
+                c_acc,
+            )
             return raw, ".wav"
         elif eng == "openai":
             raw = await synthesize_openai(

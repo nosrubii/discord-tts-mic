@@ -5,6 +5,7 @@ and syncs `cloned_voices/` into VoiceStudio voice profiles.
 """
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -34,6 +35,7 @@ VOICESTUDIO_PYTHON = os.path.join(VOICESTUDIO_DIR, ".venv", "Scripts", "python.e
 VOICESTUDIO_MAIN = os.path.join(VOICESTUDIO_DIR, "backend", "main.py")
 VOICESTUDIO_PORT = 3900
 VOICESTUDIO_BASE_URL = f"http://127.0.0.1:{VOICESTUDIO_PORT}"
+CLONED_SAMPLES_DIR = os.path.join(CLONED_VOICES_DIR, "_samples")
 OMNIVOICE_REPO_ID = "k2-fsa/OmniVoice"
 OMNIVOICE_LICENSE_REPOS = ("k2-fsa/OmniVoice", "eustlb/higgs-audio-v2-tokenizer")
 
@@ -67,6 +69,35 @@ def clone_runtime_available() -> bool:
     if os.path.isfile(VOICESTUDIO_PYTHON) and os.path.isfile(VOICESTUDIO_MAIN):
         return True
     return _CLIENT.is_healthy()
+
+
+def prewarm_clone_engine() -> Dict:
+    """Asynchronously start/warm the local VoiceStudio backend if available."""
+    if not clone_runtime_available():
+        return {
+            "ok": False,
+            "started": False,
+            "message": "VoiceStudio não está instalado em voicestudio_backend/.",
+        }
+    if _CLIENT.loaded or _CLIENT.is_healthy():
+        return {
+            "ok": True,
+            "started": False,
+            "message": "Motor de voz clonada já está aquecido.",
+        }
+
+    def _bg() -> None:
+        try:
+            _CLIENT.warmup()
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return {
+        "ok": True,
+        "started": True,
+        "message": "Pré-aquecimento do VoiceStudio iniciado em segundo plano.",
+    }
 
 
 def list_cloned_voices() -> List[Tuple[str, str]]:
@@ -162,23 +193,8 @@ def _ensure_ref_transcript(audio_path: str, explicit_text: str = "") -> str:
     return transcript
 
 
-def import_cloned_voice(
-    src_path: str,
-    desired_name: Optional[str] = None,
-    max_seconds: float = 18.0,
-    ref_text: str = "",
-) -> Tuple[str, str]:
-    """
-    Convert any audio/video file into a broadcast-clean mono 22.05 kHz PCM16 .wav inside cloned_voices/
-    and register it in VoiceStudio if the backend is running.
-    """
-    if not src_path or not os.path.isfile(src_path):
-        raise FileNotFoundError(f"Arquivo não encontrado: {src_path}")
-
-    ensure_cloned_voices_dir()
-    base_name = sanitize_voice_name(desired_name or os.path.splitext(os.path.basename(src_path))[0])
-    dst_path = os.path.join(CLONED_VOICES_DIR, f"{base_name}.wav")
-
+def _clean_audio_to_wav(src_path: str, dst_path: str, max_seconds: float = 18.0) -> None:
+    """Convert any audio/video file into a broadcast-clean mono 22.05 kHz PCM16 WAV."""
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
         filter_clean = (
@@ -265,6 +281,272 @@ def import_cloned_voice(
         resampled = resample_audio(mono, sr, 22050, 1)[:, 0]
         sf.write(dst_path, resampled, 22050, subtype="PCM_16")
 
+
+def _audio_duration_safe(path: str) -> float:
+    try:
+        return round(float(sf.info(path).duration or 0.0), 2)
+    except Exception:
+        return 0.0
+
+
+def _sample_dir_for(voice_name: str) -> str:
+    return os.path.join(CLONED_SAMPLES_DIR, sanitize_voice_name(voice_name))
+
+
+def get_voice_samples(voice_name: str) -> List[Dict]:
+    """Return reference audio samples for a cloned voice."""
+    base_name = sanitize_voice_name(voice_name)
+    sdir = _sample_dir_for(base_name)
+    if os.path.isdir(sdir):
+        wavs = sorted(fn for fn in os.listdir(sdir) if fn.lower().endswith(".wav"))
+        if wavs:
+            items: List[Dict] = []
+            for fn in wavs:
+                full = os.path.join(sdir, fn)
+                if not os.path.isfile(full):
+                    continue
+                stem = os.path.splitext(fn)[0]
+                display = re.sub(r"^\d+_", "", stem).replace("_", " ").strip() or stem
+                if display.lower() == "original":
+                    display = "Amostra original"
+                items.append(
+                    {
+                        "id": fn,
+                        "filename": fn,
+                        "name": display,
+                        "path": full,
+                        "duration": _audio_duration_safe(full),
+                    }
+                )
+            if items:
+                return items
+
+    base_wav = os.path.join(CLONED_VOICES_DIR, f"{base_name}.wav")
+    if os.path.isfile(base_wav):
+        return [
+            {
+                "id": "base",
+                "filename": f"{base_name}.wav",
+                "name": "Amostra original",
+                "path": base_wav,
+                "duration": _audio_duration_safe(base_wav),
+            }
+        ]
+    return []
+
+
+def rebuild_enhanced_voice(voice_name: str) -> Dict:
+    """Composite up to 6 reference WAV clips into one normalized 22.05 kHz WAV + combined transcript."""
+    base_name = sanitize_voice_name(voice_name)
+    sdir = _sample_dir_for(base_name)
+    if not os.path.isdir(sdir):
+        raise FileNotFoundError(f"Nenhuma pasta de amostras encontrada para '{base_name}'.")
+
+    wav_files = sorted(
+        os.path.join(sdir, fn)
+        for fn in os.listdir(sdir)
+        if fn.lower().endswith(".wav") and os.path.isfile(os.path.join(sdir, fn))
+    )[:6]
+    if not wav_files:
+        raise ValueError("Uma voz clonada precisa manter pelo menos 1 amostra.")
+
+    target_sr = 22050
+    per_clip_max = min(14.0, 26.0 / float(len(wav_files)))
+    pause_pad = np.zeros(int(target_sr * 0.220), dtype=np.float32)
+    tail_pad = np.zeros(int(target_sr * 0.250), dtype=np.float32)
+
+    pieces: List[np.ndarray] = []
+    transcripts: List[str] = []
+
+    for idx, wpath in enumerate(wav_files):
+        data, sr = sf.read(wpath, dtype="float32")
+        mono = np.mean(data, axis=1) if data.ndim > 1 else np.asarray(data, dtype=np.float32)
+        if int(sr) != target_sr and len(mono) > 8:
+            mono = resample_audio(mono[:, np.newaxis], int(sr), target_sr, 1)[:, 0]
+        max_len = int(round(per_clip_max * target_sr))
+        if len(mono) > max_len:
+            mono = mono[:max_len]
+        if len(mono) == 0:
+            continue
+
+        # RMS-normalize cleanly (target 0.11, peak-safe <= 0.85)
+        rms = float(np.sqrt(np.mean(mono * mono)))
+        if rms > 1e-5:
+            mono = mono * min(4.0, 0.11 / rms)
+        peak = float(np.max(np.abs(mono)))
+        if peak > 0.85:
+            mono = mono * (0.85 / peak)
+
+        # 15ms fade-in/out
+        fn_len = min(len(mono), max(1, int(target_sr * 0.015)))
+        if fn_len > 1:
+            mono = mono.copy()
+            mono[:fn_len] *= np.linspace(0.0, 1.0, fn_len, dtype=np.float32)
+            mono[-fn_len:] *= np.linspace(1.0, 0.0, fn_len, dtype=np.float32)
+
+        pieces.append(mono.astype(np.float32))
+        if idx < len(wav_files) - 1:
+            pieces.append(pause_pad)
+
+        txt = _read_sidecar_transcript(wpath)
+        if txt:
+            transcripts.append(txt)
+
+    if not pieces:
+        raise RuntimeError("Não foi possível processar as amostras de áudio.")
+
+    pieces.append(tail_pad)
+    combined = np.clip(np.concatenate(pieces), -1.0, 1.0).astype(np.float32)
+
+    ensure_cloned_voices_dir()
+    dst_path = os.path.join(CLONED_VOICES_DIR, f"{base_name}.wav")
+    tmp_path = os.path.join(CLONED_VOICES_DIR, f".__rebuild_{int(time.time() * 1000)}.wav")
+    sf.write(tmp_path, combined, target_sr, subtype="PCM_16", format="WAV")
+    os.replace(tmp_path, dst_path)
+
+    combined_transcript = " ".join(t.strip() for t in transcripts if t.strip()).strip()
+    if combined_transcript:
+        try:
+            with open(os.path.splitext(dst_path)[0] + ".txt", "w", encoding="utf-8") as tf:
+                tf.write(combined_transcript)
+        except Exception:
+            pass
+
+    if _CLIENT.loaded or _CLIENT.is_healthy():
+        try:
+            _CLIENT.refresh_profile_for_audio(base_name, dst_path, ref_text=combined_transcript)
+        except Exception:
+            pass
+
+    total_dur = round(len(combined) / float(target_sr), 2)
+    return {
+        "voice_name": base_name,
+        "path": dst_path,
+        "sample_count": len(wav_files),
+        "total_duration": total_dur,
+        "samples": get_voice_samples(base_name),
+    }
+
+
+def enhance_cloned_voice(
+    voice_name: str,
+    src_path: str,
+    sample_name: str = "",
+    ref_text: str = "",
+) -> Dict:
+    """Add an additional reference sample (up to 6 total) to an existing cloned voice and rebuild."""
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Arquivo de amostra não encontrado: {src_path}")
+
+    base_name = sanitize_voice_name(voice_name)
+    base_wav = os.path.join(CLONED_VOICES_DIR, f"{base_name}.wav")
+    if not os.path.isfile(base_wav):
+        raise FileNotFoundError(f"Voz clonada '{base_name}' não encontrada.")
+
+    sdir = _sample_dir_for(base_name)
+    os.makedirs(sdir, exist_ok=True)
+    existing = sorted(fn for fn in os.listdir(sdir) if fn.lower().endswith(".wav"))
+
+    if not existing:
+        orig_dst = os.path.join(sdir, "01_original.wav")
+        shutil.copy2(base_wav, orig_dst)
+        orig_txt = os.path.splitext(base_wav)[0] + ".txt"
+        if os.path.isfile(orig_txt):
+            shutil.copy2(orig_txt, os.path.splitext(orig_dst)[0] + ".txt")
+        existing = ["01_original.wav"]
+
+    if len(existing) >= 6:
+        raise ValueError("Limite de 6 amostras por voz atingido. Remova uma antes de adicionar outra.")
+
+    max_idx = 0
+    for fn in existing:
+        m = re.match(r"^(\d+)_", fn)
+        if m:
+            max_idx = max(max_idx, int(m.group(1)))
+    next_idx = max_idx + 1 if max_idx > 0 else len(existing) + 1
+
+    raw_label = (sample_name or os.path.splitext(os.path.basename(src_path))[0]).strip()
+    clean_label = sanitize_voice_name(raw_label).replace(" ", "_")[:32] or f"amostra_{next_idx}"
+    dst_sample = os.path.join(sdir, f"{next_idx:02d}_{clean_label}.wav")
+    _clean_audio_to_wav(src_path, dst_sample, max_seconds=18.0)
+
+    clean_ref = (ref_text or "").strip()
+    if clean_ref:
+        try:
+            with open(os.path.splitext(dst_sample)[0] + ".txt", "w", encoding="utf-8") as tf:
+                tf.write(clean_ref)
+        except Exception:
+            pass
+    else:
+        try:
+            _ensure_ref_transcript(dst_sample)
+        except Exception:
+            pass
+
+    return rebuild_enhanced_voice(base_name)
+
+
+def delete_voice_sample(voice_name: str, sample_id: str) -> Dict:
+    """Remove a reference sample from an enhanced cloned voice and rebuild."""
+    base_name = sanitize_voice_name(voice_name)
+    sdir = _sample_dir_for(base_name)
+    if not os.path.isdir(sdir):
+        raise ValueError("Uma voz clonada precisa manter pelo menos 1 amostra.")
+
+    existing = sorted(fn for fn in os.listdir(sdir) if fn.lower().endswith(".wav"))
+    if len(existing) <= 1:
+        raise ValueError("Uma voz clonada precisa manter pelo menos 1 amostra.")
+
+    sid = os.path.basename((sample_id or "").strip())
+    target = os.path.join(sdir, sid)
+    if not sid or not os.path.isfile(target):
+        raise FileNotFoundError(f"Amostra não encontrada: {sid}")
+
+    os.remove(target)
+    sidecar = os.path.splitext(target)[0] + ".txt"
+    if os.path.isfile(sidecar):
+        try:
+            os.remove(sidecar)
+        except OSError:
+            pass
+
+    return rebuild_enhanced_voice(base_name)
+
+
+def import_cloned_voice(
+    src_path: str,
+    desired_name: Optional[str] = None,
+    max_seconds: float = 18.0,
+    ref_text: str = "",
+) -> Tuple[str, str]:
+    """
+    Convert any audio/video file into a broadcast-clean mono 22.05 kHz PCM16 .wav inside cloned_voices/
+    and register it in VoiceStudio if the backend is running.
+    """
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Arquivo não encontrado: {src_path}")
+
+    ensure_cloned_voices_dir()
+    base_name = sanitize_voice_name(desired_name or os.path.splitext(os.path.basename(src_path))[0])
+    dst_path = os.path.join(CLONED_VOICES_DIR, f"{base_name}.wav")
+
+    _clean_audio_to_wav(src_path, dst_path, max_seconds=max_seconds)
+
+    # Append 250ms clean silence (+ 15ms fade-out) to reference clip so OmniVoice
+    # never bleeds the final phoneme of the reference into the start of synthesized speech.
+    try:
+        ref_arr, ref_sr = sf.read(dst_path, dtype="float32")
+        if ref_arr.ndim > 1:
+            ref_arr = np.mean(ref_arr, axis=1)
+        fade_n = min(len(ref_arr), max(1, int(ref_sr * 0.015)))
+        if fade_n > 1:
+            ref_arr = ref_arr.copy()
+            ref_arr[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+        tail_pad = np.zeros(int(ref_sr * 0.250), dtype=np.float32)
+        sf.write(dst_path, np.concatenate([ref_arr, tail_pad]), ref_sr, subtype="PCM_16")
+    except Exception:
+        pass
+
     clean_ref = (ref_text or "").strip()
     if clean_ref:
         try:
@@ -309,6 +591,391 @@ async def clone_from_elevenlabs_voice(
         with open(tmp_mp3, "wb") as f:
             f.write(mp3_bytes)
         return await asyncio.to_thread(import_cloned_voice, tmp_mp3, clean_name, 25.0, CLONE_SAMPLE_TEXT_PT)
+
+
+_PTBR_ACCENTS: Dict[str, str] = {
+    "nao": "não",
+    "voce": "você",
+    "voces": "vocês",
+    "tambem": "também",
+    "entao": "então",
+    "ja": "já",
+    "so": "só",
+    "ate": "até",
+    "estao": "estão",
+    "sao": "são",
+    "vao": "vão",
+    "dao": "dão",
+    "faco": "faço",
+    "faca": "faça",
+    "alguem": "alguém",
+    "ninguem": "ninguém",
+    "porem": "porém",
+    "alem": "além",
+    "parabens": "parabéns",
+    "cafe": "café",
+    "facil": "fácil",
+    "dificil": "difícil",
+    "rapido": "rápido",
+    "rapida": "rápida",
+    "otimo": "ótimo",
+    "otima": "ótima",
+    "pessimo": "péssimo",
+    "pessima": "péssima",
+    "proximo": "próximo",
+    "proxima": "próxima",
+    "ultimo": "último",
+    "ultima": "última",
+    "unico": "único",
+    "unica": "única",
+    "musica": "música",
+    "musicas": "músicas",
+    "numero": "número",
+    "numeros": "números",
+    "duvida": "dúvida",
+    "duvidas": "dúvidas",
+    "video": "vídeo",
+    "videos": "vídeos",
+    "audio": "áudio",
+    "audios": "áudios",
+    "agua": "água",
+    "saude": "saúde",
+    "saida": "saída",
+    "coracao": "coração",
+    "atencao": "atenção",
+    "situacao": "situação",
+    "irmao": "irmão",
+    "irmaos": "irmãos",
+    "mao": "mão",
+    "maos": "mãos",
+    "pao": "pão",
+    "chao": "chão",
+    "abraco": "abraço",
+    "abracos": "abraços",
+    "espaco": "espaço",
+    "cabeca": "cabeça",
+    "crianca": "criança",
+    "criancas": "crianças",
+    "forca": "força",
+    "preco": "preço",
+    "precos": "preços",
+    "servico": "serviço",
+    "servicos": "serviços",
+    "justica": "justiça",
+    "licenca": "licença",
+    "diferenca": "diferença",
+    "opcao": "opção",
+    "opcoes": "opções",
+    "acao": "ação",
+    "acoes": "ações",
+    "informacao": "informação",
+    "informacoes": "informações",
+    "configuracao": "configuração",
+    "configuracoes": "configurações",
+    "versao": "versão",
+    "versoes": "versões",
+    "funcao": "função",
+    "funcoes": "funções",
+    "questao": "questão",
+    "questoes": "questões",
+    "razao": "razão",
+    "razoes": "razões",
+    "solucao": "solução",
+    "solucoes": "soluções",
+    "conexao": "conexão",
+    "conexoes": "conexões",
+    "decisao": "decisão",
+    "decisoes": "decisões",
+    "visao": "visão",
+    "permissao": "permissão",
+    "opiniao": "opinião",
+    "reuniao": "reunião",
+    "reunioes": "reuniões",
+    "milhao": "milhão",
+    "milhoes": "milhões",
+    "mae": "mãe",
+    "maes": "mães",
+    "amanha": "amanhã",
+    "sabado": "sábado",
+    "terca": "terça",
+    "atras": "atrás",
+    "comeco": "começo",
+    "comecar": "começar",
+    "esqueca": "esqueça",
+    "almoco": "almoço",
+    "acucar": "açúcar",
+    "tambem": "também",
+    "sera": "será",
+    "esta": "está",
+    "estao": "estão",
+    "tres": "três",
+    "apos": "após",
+    "voce": "você",
+    "ola": "olá",
+    "alguem": "alguém",
+    "ninguem": "ninguém",
+    "codigo": "código",
+    "pagina": "página",
+    "paginas": "páginas",
+    "publico": "público",
+    "silencio": "silêncio",
+    "experiencia": "experiência",
+    "paciencia": "paciência",
+    "referencia": "referência",
+    "frequencia": "frequência",
+    "noticia": "notícia",
+    "noticias": "notícias",
+    "historia": "história",
+    "memoria": "memória",
+    "serio": "sério",
+    "seria": "séria",
+    "obvio": "óbvio",
+    "inicio": "início",
+    "horario": "horário",
+    "usuario": "usuário",
+    "necessario": "necessário",
+    "comentario": "comentário",
+    "familia": "família",
+    "policia": "polícia",
+    "pais": "país",
+    "corajoso": "corajoso",
+    "coracoes": "corações",
+    "emocao": "emoção",
+    "emocoes": "emoções",
+    "excecao": "exceção",
+    "protecao": "proteção",
+    "direcao": "direção",
+    "corrigicao": "corrigição",
+    "traducao": "tradução",
+    "gravacao": "gravação",
+    "notificacao": "notificação",
+    "atualizacao": "atualização",
+    "instalacao": "instalação",
+    "producao": "produção",
+    "reproducao": "reprodução",
+    "combinacao": "combinação",
+    "explicacao": "explicação",
+    "aplicacao": "aplicação",
+    "operacao": "operação",
+    "avaliacao": "avaliação",
+    "edicao": "edição",
+    "posicao": "posição",
+    "condicao": "condição",
+    "descricao": "descrição",
+    "inscricao": "inscrição",
+    "comunicacao": "comunicação",
+    "organizacao": "organização",
+    "confirmacao": "confirmação",
+    "alteracao": "alteração",
+    "criacao": "criação",
+    "divisao": "divisão",
+    "missao": "missão",
+    "sessao": "sessão",
+    "pressao": "pressão",
+    "expressao": "expressão",
+    "confusao": "confusão",
+    "ilusao": "ilusão",
+    "precisao": "precisão",
+    "conclusao": "conclusão",
+    "televisao": "televisão",
+    "aviao": "avião",
+    "coracao": "coração",
+    "balao": "balão",
+    "cancao": "canção",
+    "nacao": "nação",
+    "estacao": "estação",
+    "praca": "praça",
+    "graca": "graça",
+    "raca": "raça",
+    "caca": "caça",
+    "taca": "taça",
+    "peca": "peça",
+    "poca": "poça",
+    "boca": "boca",
+    "moca": "moça",
+    "louca": "louça",
+    "danca": "dança",
+    "mudanca": "mudança",
+    "esperanca": "esperança",
+    "lembranca": "lembrança",
+    "seguranca": "segurança",
+    "confianca": "confiança",
+    "cobranca": "cobrança",
+    "doenca": "doença",
+    "presenca": "presença",
+    "crenca": "crença",
+    "sentenca": "sentença",
+    "balanca": "balança",
+    "alianca": "aliança",
+}
+# Remove any neutral words accidentally included
+for _drop in ("corajoso", "boca", "corrigicao", "pais", "esta", "seria"):
+    _PTBR_ACCENTS.pop(_drop, None)
+
+_EN_STOPWORDS = frozenset(
+    {
+        "the", "and", "you", "are", "how", "what", "where", "when", "who", "why",
+        "hello", "hi", "hey", "thanks", "thank", "please", "yes", "not", "is",
+        "was", "were", "have", "has", "had", "will", "would", "could", "should",
+        "this", "that", "with", "from", "for", "your", "my", "our", "their",
+        "doing", "today", "good", "morning", "night", "sorry", "bro", "mate",
+        "yeah", "nope", "okay",
+    }
+)
+_PT_CUES = frozenset(
+    {
+        "que", "com", "para", "pra", "nao", "não", "voce", "você", "tambem",
+        "também", "eu", "ele", "ela", "isso", "tudo", "bem", "mais", "muito",
+        "agora", "aqui", "foi", "está", "tá", "tô", "bora", "valeu", "fala",
+        "beleza", "oi", "ola", "olá", "sim", "sei", "quer", "entao", "então",
+    }
+)
+_WORD_RE = re.compile(r"\b([A-Za-zÀ-ÿ]+)\b")
+
+
+def _match_case(src: str, repl: str) -> str:
+    if len(src) > 1 and src.isupper():
+        return repl.upper()
+    if src[0].isupper():
+        return repl[0].upper() + repl[1:]
+    return repl
+
+
+def normalize_ptbr_accents(text: str, language: str = "auto") -> str:
+    """Restore unambiguous PT-BR diacritics while leaving English/foreign text untouched."""
+    if not text:
+        return text
+    lang = (language or "auto").strip().lower()
+    if lang not in ("auto", "pt", ""):
+        return text
+
+    if lang in ("auto", ""):
+        if re.search(r"[à-ÿÀ-Ÿ]", text):
+            has_pt_chars = True
+        else:
+            has_pt_chars = False
+        words_low = [m.group(1).lower() for m in _WORD_RE.finditer(text)]
+        en_hits = sum(1 for w in words_low if w in _EN_STOPWORDS)
+        pt_hits = sum(1 for w in words_low if w in _PT_CUES)
+        if en_hits >= 2 and not has_pt_chars and pt_hits < en_hits:
+            return text
+        if en_hits >= 1 and pt_hits == 0 and not has_pt_chars:
+            return text
+
+    def _repl(match: re.Match) -> str:
+        tok = match.group(1)
+        target = _PTBR_ACCENTS.get(tok.lower())
+        if target is None:
+            return tok
+        return _match_case(tok, target)
+
+    return _WORD_RE.sub(_repl, text)
+
+
+def _normalize_clone_text(text: str) -> str:
+    """Clean whitespace, capitalize start, and ensure ending punctuation for stable OmniVoice onset."""
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return s
+    if s[0].isalpha() and s[0].islower():
+        s = s[0].upper() + s[1:]
+    if s[-1] not in ".!?…":
+        s = s + "."
+    return s
+
+
+def _has_meaningful_speech(wav_bytes: bytes, min_ms: int = 120) -> bool:
+    """Return True if WAV contains at least min_ms of speech-level energy."""
+    if not wav_bytes:
+        return False
+    try:
+        arr, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    except Exception:
+        return False
+    mono = np.mean(arr, axis=1) if arr.ndim > 1 else arr
+    if len(mono) < int(sr * (min_ms / 1000.0)):
+        return False
+    hop = max(1, int(sr * 0.010))
+    n_frames = len(mono) // hop
+    if n_frames <= 0:
+        return False
+    framed = mono[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(framed * framed, axis=1))
+    peak_rms = float(np.max(rms)) if len(rms) else 0.0
+    if peak_rms < 0.015:
+        return False
+    thresh = max(0.012, peak_rms * 0.12)
+    active_ms = int(np.sum(rms >= thresh)) * 10
+    return active_ms >= min_ms
+
+
+def _clean_cloned_wav(wav_bytes: bytes) -> bytes:
+    """
+    Remove isolated leading reference-bleed blips (<85ms burst followed by >=75ms pause
+    with real speech following), apply a 12ms fade-in, and add 160ms pre-roll + 100ms tail silence
+    so VB-Cable and Discord noise gates never clip the first syllable.
+    """
+    if not wav_bytes:
+        return wav_bytes
+    try:
+        arr, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    except Exception:
+        return wav_bytes
+
+    mono = np.mean(arr, axis=1) if arr.ndim > 1 else arr
+    if len(mono) < int(sr * 0.08):
+        return wav_bytes
+
+    hop = max(1, int(sr * 0.010))
+    n_frames = len(mono) // hop
+    if n_frames >= 12:
+        framed = mono[: n_frames * hop].reshape(n_frames, hop)
+        rms = np.sqrt(np.mean(framed * framed, axis=1))
+        peak_rms = float(np.max(rms)) if len(rms) else 0.0
+        thresh = max(0.012, peak_rms * 0.09)
+        active = rms >= thresh
+
+        scan_limit = min(n_frames, 35)
+        first_on = -1
+        for i in range(scan_limit):
+            if active[i]:
+                first_on = i
+                break
+
+        if first_on >= 0:
+            burst_end = first_on
+            while burst_end < n_frames and active[burst_end]:
+                burst_end += 1
+            burst_ms = (burst_end - first_on) * 10
+
+            gap_end = burst_end
+            while gap_end < n_frames and not active[gap_end]:
+                gap_end += 1
+            gap_ms = (gap_end - burst_end) * 10
+            remaining_ms = (n_frames - gap_end) * 10
+
+            if burst_ms < 85 and gap_ms >= 75 and gap_end < n_frames and remaining_ms >= 120:
+                trim_sample = max(0, (gap_end - 1) * hop)
+                mono = mono[trim_sample:]
+            elif first_on > 2:
+                trim_sample = max(0, (first_on - 1) * hop)
+                mono = mono[trim_sample:]
+
+    mono = mono.copy()
+    fi = min(len(mono), max(1, int(sr * 0.012)))
+    if fi > 1:
+        mono[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    fo = min(len(mono), max(1, int(sr * 0.018)))
+    if fo > 1:
+        mono[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+
+    pre_roll = np.zeros(int(sr * 0.160), dtype=np.float32)
+    tail_pad = np.zeros(int(sr * 0.100), dtype=np.float32)
+    cleaned = np.clip(np.concatenate([pre_roll, mono, tail_pad]), -1.0, 1.0)
+
+    out_buf = io.BytesIO()
+    sf.write(out_buf, cleaned, int(sr), subtype="PCM_16", format="WAV")
+    return out_buf.getvalue()
 
 
 class VoiceStudioManager:
@@ -518,6 +1185,20 @@ class VoiceStudioManager:
                 return mapping[name]
             return self._create_profile_locked(name, audio_path, ref_text=ref_text)
 
+    def refresh_profile_for_audio(self, name: str, audio_path: str, ref_text: str = "") -> str:
+        """Delete existing profile (if any) and recreate it from the updated reference WAV/transcript."""
+        with self._lock:
+            self._start_server_locked()
+            mapping = self._refresh_profiles_locked()
+            old_pid = mapping.get(name)
+            if old_pid:
+                try:
+                    self._http("DELETE", f"/profiles/{old_pid}", timeout=15.0)
+                except Exception:
+                    pass
+                self._profiles_by_name.pop(name, None)
+            return self._create_profile_locked(name, audio_path, ref_text=ref_text)
+
     def warmup(self, speaker_wav: Optional[str] = None) -> Dict:
         with self._lock:
             self._start_server_locked()
@@ -555,10 +1236,15 @@ class VoiceStudioManager:
         speaker_wav: str,
         rate: int = 0,
         stop_event: Optional[threading.Event] = None,
+        language: str = "auto",
+        num_step: int = 16,
+        ptbr_accents: bool = True,
     ) -> bytes:
         if stop_event is not None and stop_event.is_set():
             return b""
         speed = max(0.50, min(2.00, 1.0 + (float(rate) / 100.0)))
+        lang = (language or "auto").strip().lower()
+        steps = max(8, min(64, int(num_step or 16)))
 
         with self._lock:
             if stop_event is not None and stop_event.is_set():
@@ -568,28 +1254,52 @@ class VoiceStudioManager:
             if stop_event is not None and stop_event.is_set():
                 return b""
 
-            payload = {
+            prepared = normalize_ptbr_accents(text, language=lang) if ptbr_accents else text
+            clean_text = _normalize_clone_text(prepared)
+            base_payload: Dict = {
                 "model": "omnivoice",
-                "input": text,
+                "input": clean_text,
                 "voice": profile_id,
-                "language": "pt",
                 "speed": round(speed, 3),
+                "num_step": steps,
                 "response_format": "wav",
             }
-            for attempt in range(6):
-                if stop_event is not None and stop_event.is_set():
-                    return b""
-                code, raw = self._http("POST", "/v1/audio/speech", json_body=payload, timeout=600.0)
-                if code == 429 and attempt < 5:
-                    time.sleep(1.5)
-                    continue
-                break
+            if lang and lang != "auto":
+                base_payload["language"] = lang
+
+            def _request_speech(payload: Dict) -> Tuple[int, bytes]:
+                last_code, last_raw = 500, b""
+                for attempt in range(6):
+                    if stop_event is not None and stop_event.is_set():
+                        return 0, b""
+                    last_code, last_raw = self._http("POST", "/v1/audio/speech", json_body=payload, timeout=600.0)
+                    if last_code == 429 and attempt < 5:
+                        time.sleep(1.5)
+                        continue
+                    break
+                return last_code, last_raw
+
+            code, raw = _request_speech(base_payload)
+            if code == 0:
+                return b""
             if code == 403 and b"model_licence_required" in raw:
                 raise ModelLicenseRequiredError("Aceite os termos do modelo OmniVoice (VoiceStudio) para sintetizar.")
             if code != 200:
                 raise RuntimeError(f"VoiceStudio ({code}): {raw.decode('utf-8', 'replace')[:160]}")
+
+            # Single-word / very short phrase stability retry if output has insufficient speech energy
+            stripped = clean_text.strip(" .!?…")
+            is_short = len(stripped) <= 12 or len(stripped.split()) <= 1
+            if is_short and not _has_meaningful_speech(raw, min_ms=120) and (stop_event is None or not stop_event.is_set()):
+                retry_payload = dict(base_payload)
+                retry_payload["num_step"] = max(20, steps)
+                retry_payload["speed"] = 0.90
+                r_code, r_raw = _request_speech(retry_payload)
+                if r_code == 200 and _has_meaningful_speech(r_raw, min_ms=80):
+                    raw = r_raw
+
             self.loaded = True
-            return raw
+            return _clean_cloned_wav(raw)
 
     def get_license_status(self, repo_id: Optional[str] = None) -> Dict:
         repos = (repo_id,) if repo_id else OMNIVOICE_LICENSE_REPOS
@@ -630,6 +1340,55 @@ class VoiceStudioManager:
                     raise RuntimeError(f"Erro ao aceitar licença ({p_code}): {p_raw.decode('utf-8', 'replace')[:140]}")
                 last_st = json.loads(p_raw.decode("utf-8"))
             return last_st
+
+    def delete_profile(self, name: str = "", profile_id: str = "") -> bool:
+        """Delete a profile from local cache and (when running) from VoiceStudio server."""
+        removed = False
+        name_l = (name or "").strip().lower()
+        pid_target = (profile_id or "").strip()
+
+        with self._lock:
+            target_names = []
+            target_pids = []
+            for k, v in list(self._profiles_by_name.items()):
+                if (name_l and k.lower() == name_l) or (pid_target and v == pid_target):
+                    target_names.append(k)
+                    if v:
+                        target_pids.append(v)
+
+            if self.loaded or self.is_healthy():
+                if not target_pids:
+                    try:
+                        refreshed = self._refresh_profiles_locked()
+                        for k, v in refreshed.items():
+                            if (name_l and k.lower() == name_l) or (pid_target and v == pid_target):
+                                if k not in target_names:
+                                    target_names.append(k)
+                                if v and v not in target_pids:
+                                    target_pids.append(v)
+                    except Exception:
+                        pass
+
+                pids_to_delete = list(target_pids)
+                if pid_target and not os.path.isfile(pid_target) and pid_target not in pids_to_delete:
+                    pids_to_delete.append(pid_target)
+
+                for pid in pids_to_delete:
+                    try:
+                        code, _ = self._http("DELETE", f"/profiles/{pid}", timeout=15.0)
+                        if code in (200, 204):
+                            removed = True
+                    except Exception:
+                        pass
+
+            meta = getattr(self, "_profiles_meta", None)
+            for k in target_names:
+                if self._profiles_by_name.pop(k, None) is not None:
+                    removed = True
+                if isinstance(meta, dict):
+                    meta.pop(k, None)
+
+        return removed
 
     def shutdown(self) -> None:
         with self._lock:
@@ -675,8 +1434,19 @@ def synthesize_cloned_voice(
     speaker_wav: str,
     rate: int = 0,
     stop_event: Optional[threading.Event] = None,
+    language: str = "auto",
+    num_step: int = 16,
+    ptbr_accents: bool = True,
 ) -> bytes:
-    return _CLIENT.synthesize(text=text, speaker_wav=speaker_wav, rate=rate, stop_event=stop_event)
+    return _CLIENT.synthesize(
+        text=text,
+        speaker_wav=speaker_wav,
+        rate=rate,
+        stop_event=stop_event,
+        language=language,
+        num_step=num_step,
+        ptbr_accents=ptbr_accents,
+    )
 
 
 def shutdown_voice_clone_worker() -> None:
@@ -689,3 +1459,59 @@ def get_voicestudio_license_status() -> Dict:
 
 def accept_voicestudio_license() -> Dict:
     return _CLIENT.accept_license()
+
+
+def delete_cloned_voice(name: str = "", path_or_id: str = "") -> bool:
+    """Remove a cloned voice's local audio file (+ .txt sidecar) and VoiceStudio profile."""
+    ensure_cloned_voices_dir()
+    base_dir = os.path.abspath(CLONED_VOICES_DIR)
+    removed_local = False
+    clean_name = (name or "").strip()
+    clean_ref = (path_or_id or "").strip()
+
+    def _is_inside(candidate: str) -> bool:
+        try:
+            return os.path.commonpath([base_dir, os.path.abspath(candidate)]) == base_dir
+        except ValueError:
+            return False
+
+    target_file: Optional[str] = None
+    if clean_ref and os.path.isfile(clean_ref) and _is_inside(clean_ref):
+        target_file = os.path.abspath(clean_ref)
+    else:
+        needles = {x.lower() for x in (clean_name, clean_ref) if x}
+        for fname in os.listdir(base_dir):
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in (".wav", ".mp3", ".ogg", ".flac"):
+                continue
+            stem = os.path.splitext(fname)[0]
+            if stem.lower() in needles or fname.lower() in needles:
+                candidate = os.path.join(base_dir, fname)
+                if os.path.isfile(candidate) and _is_inside(candidate):
+                    target_file = candidate
+                    if not clean_name:
+                        clean_name = stem
+                    break
+
+    if target_file:
+        if not clean_name:
+            clean_name = os.path.splitext(os.path.basename(target_file))[0]
+        try:
+            os.remove(target_file)
+            removed_local = True
+        except OSError:
+            pass
+        sidecar = os.path.splitext(target_file)[0] + ".txt"
+        if os.path.isfile(sidecar) and _is_inside(sidecar):
+            try:
+                os.remove(sidecar)
+            except OSError:
+                pass
+
+    sample_dir = _sample_dir_for(clean_name) if clean_name else ""
+    if sample_dir and os.path.isdir(sample_dir) and _is_inside(sample_dir):
+        shutil.rmtree(sample_dir, ignore_errors=True)
+
+    profile_id = clean_ref if (clean_ref and not os.path.isfile(clean_ref) and not os.sep in clean_ref) else ""
+    removed_profile = _CLIENT.delete_profile(name=clean_name, profile_id=profile_id)
+    return removed_local or removed_profile

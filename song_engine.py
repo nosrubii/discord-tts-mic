@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -16,11 +17,15 @@ import numpy as np
 import soundfile as sf
 
 from audio_engine import decode_audio_bytes, resample_audio
-from config_store import BASE_DIR, SOUNDS_DIR
-from tts_engines import synthesize_speech
+from config_store import BASE_DIR, CLONED_VOICES_DIR, SOUNDS_DIR, VOICESTUDIO_DIR
 
 
 SONG_CACHE_DIR = os.path.join(BASE_DIR, ".song_cache")
+STEMS_CACHE_DIR = os.path.join(BASE_DIR, "models", "stems_cache")
+STEMS_CACHE_MAX_ENTRIES = 20
+VOICESTUDIO_PYTHON = os.path.join(VOICESTUDIO_DIR, ".venv", "Scripts", "python.exe")
+SEED_VC_DIR = os.path.join(BASE_DIR, "seed_vc_backend")
+SEED_VC_INFERENCE = os.path.join(SEED_VC_DIR, "inference.py")
 
 SUPPORTED_MEDIA_EXTS = (
     ".mp3",
@@ -37,11 +42,14 @@ SUPPORTED_MEDIA_EXTS = (
 )
 
 SING_MODES = [
-    ("Cover Neural (ElevenLabs — mesma voz)", "elevenlabs_sts"),
-    ("Melodia + Letra (Grátis — qualquer voz)", "melody_tts"),
+    ("Cover Neural Local (Seed-VC + Demucs — Grátis)", "seed_vc"),
+    ("Cover Neural (ElevenLabs STS — API)", "elevenlabs_sts"),
 ]
 
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+_RUNTIME_CACHE_LOCK = threading.Lock()
+_RUNTIME_CACHE: Optional[Tuple[float, Dict[str, bool]]] = None
 
 
 def _find_tool(name: str) -> str:
@@ -59,12 +67,19 @@ def _find_tool(name: str) -> str:
     return ""
 
 
-def _run_subprocess_hidden(cmd: List[str], timeout: int = 120) -> subprocess.CompletedProcess:
+def _run_subprocess_hidden(
+    cmd: List[str],
+    timeout: int = 120,
+    cwd: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=timeout,
+        cwd=cwd,
+        env=env,
         creationflags=_CREATION_FLAGS,
     )
 
@@ -77,6 +92,32 @@ def _is_url(source: str) -> bool:
 def _is_spotify_url(source: str) -> bool:
     low = (source or "").strip().lower()
     return "open.spotify.com/" in low or low.startswith("spotify:")
+
+
+_STREAMING_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "music.youtube.com",
+    "spotify.com",
+    "soundcloud.com",
+    "tiktok.com",
+    "instagram.com",
+    "twitch.tv",
+    "vimeo.com",
+)
+
+
+def _is_streaming_page_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return any(h in u for h in _STREAMING_HOSTS)
+
+
+def _extract_error_line(text: str, fallback: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("ERROR:"):
+            return ln[:180]
+    return lines[-1][:180] if lines else fallback
 
 
 def resolve_song_inputs(file_path: str, dir_path: str, link_url: str, last_edited: str = "") -> str:
@@ -95,8 +136,72 @@ def resolve_song_inputs(file_path: str, dir_path: str, link_url: str, last_edite
     return ""
 
 
+def resolve_target_voice_path(voice_ref: str) -> str:
+    """Resolve a cloned voice display name, filename, or absolute path inside cloned_voices/."""
+    ref = (voice_ref or "").strip().strip('"')
+    if ref and os.path.isfile(ref):
+        return os.path.abspath(ref)
+    if os.path.isdir(CLONED_VOICES_DIR):
+        needle = ref.lower()
+        files = sorted(
+            fn
+            for fn in os.listdir(CLONED_VOICES_DIR)
+            if os.path.splitext(fn)[1].lower() in (".wav", ".mp3", ".ogg", ".flac")
+        )
+        if needle:
+            for fn in files:
+                full = os.path.join(CLONED_VOICES_DIR, fn)
+                if os.path.isfile(full) and (
+                    fn.lower() == needle or os.path.splitext(fn)[0].lower() == needle
+                ):
+                    return full
+        if files:
+            return os.path.join(CLONED_VOICES_DIR, files[0])
+    return ""
+
+
+def get_song_runtime_status(force_refresh: bool = False) -> Dict[str, bool]:
+    """Return readiness flags for local Demucs + Seed-VC neural cover runtime."""
+    global _RUNTIME_CACHE
+    now = time.monotonic()
+    with _RUNTIME_CACHE_LOCK:
+        if not force_refresh and _RUNTIME_CACHE is not None and (now - _RUNTIME_CACHE[0]) < 30.0:
+            return dict(_RUNTIME_CACHE[1])
+
+    status = {
+        "demucs_ready": False,
+        "seed_vc_ready": False,
+        "cuda_available": False,
+    }
+    if os.path.isfile(VOICESTUDIO_PYTHON):
+        probe_code = (
+            "import json, importlib.util as u; "
+            "cuda=False\n"
+            "try:\n import torch; cuda=bool(torch.cuda.is_available())\n"
+            "except Exception: pass\n"
+            "dem=bool(u.find_spec('demucs'))\n"
+            "svc=bool(u.find_spec('librosa') and u.find_spec('munch') and u.find_spec('transformers') and u.find_spec('torchaudio'))\n"
+            "print(json.dumps({'demucs': dem, 'svc_deps': svc, 'cuda': cuda}))"
+        )
+        try:
+            proc = _run_subprocess_hidden([VOICESTUDIO_PYTHON, "-c", probe_code], timeout=15)
+            if proc.returncode == 0 and proc.stdout.strip():
+                info = json.loads(proc.stdout.strip().splitlines()[-1])
+                status["demucs_ready"] = bool(info.get("demucs"))
+                status["cuda_available"] = bool(info.get("cuda"))
+                status["seed_vc_ready"] = bool(info.get("svc_deps")) and os.path.isfile(SEED_VC_INFERENCE)
+        except Exception:
+            pass
+
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_CACHE = (now, dict(status))
+    return status
+
+
+# =============================================================================
+# STAGE 1: PROBE & ACQUIRE AUDIO
+# =============================================================================
 async def _fetch_spotify_metadata(url: str) -> Tuple[str, str]:
-    """Fetch track title/artist via Spotify oEmbed (or page title) and return (ytsearch_query, clean_title)."""
     oembed_url = f"https://open.spotify.com/oembed?url={quote(url.strip(), safe='')}"
     timeout = aiohttp.ClientTimeout(total=10)
     title = ""
@@ -128,9 +233,6 @@ async def _fetch_spotify_metadata(url: str) -> Tuple[str, str]:
     return f"ytsearch1:{query} audio", title[:80]
 
 
-# =============================================================================
-# STAGE 1: ACQUIRE AUDIO FROM LOCAL FILE OR VIDEO/AUDIO URL
-# =============================================================================
 async def _download_direct_url(url: str, dst_path: str) -> None:
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -145,6 +247,65 @@ async def _download_direct_url(url: str, dst_path: str) -> None:
                     f.write(chunk)
 
 
+def probe_song_media(source: str) -> Dict:
+    """Return title, author, duration_sec, thumbnail and source_type for a URL or local file."""
+    src = (source or "").strip().strip('"')
+    if not src:
+        raise ValueError("Informe uma URL ou caminho de arquivo.")
+
+    if _is_url(src):
+        ytdlp = _find_tool("yt-dlp")
+        if not ytdlp:
+            raise RuntimeError("yt-dlp não encontrado para reconhecer este link.")
+        common = [ytdlp, "--ignore-config", "--no-playlist", "--no-warnings", "--dump-single-json", "--no-download"]
+        proc = _run_subprocess_hidden([*common, src], timeout=25)
+        if (proc.returncode != 0 or not proc.stdout.strip()) and _find_tool("node"):
+            proc = _run_subprocess_hidden(
+                [*common, "--js-runtimes", "node", "--remote-components", "ejs:github", src],
+                timeout=30,
+            )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            err = _extract_error_line(proc.stderr or proc.stdout, "Não foi possível reconhecer o link.")
+            raise RuntimeError(err)
+        meta = json.loads(proc.stdout.strip().splitlines()[-1])
+        return {
+            "title": str(meta.get("title") or "Música").strip()[:120],
+            "author": str(meta.get("uploader") or meta.get("channel") or meta.get("artist") or "Desconhecido").strip()[:80],
+            "duration_sec": float(meta.get("duration") or 0.0),
+            "thumbnail": str(meta.get("thumbnail") or ""),
+            "source_type": "url",
+        }
+
+    if not os.path.isfile(src):
+        raise FileNotFoundError(f"Arquivo não encontrado: {src}")
+
+    title = os.path.splitext(os.path.basename(src))[0] or "Música"
+    duration_sec = 0.0
+    try:
+        info = sf.info(src)
+        duration_sec = float(info.duration or 0.0)
+    except Exception:
+        ffprobe = _find_tool("ffprobe")
+        if ffprobe:
+            proc = _run_subprocess_hidden(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", src],
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                try:
+                    duration_sec = float(proc.stdout.strip())
+                except ValueError:
+                    duration_sec = 0.0
+
+    return {
+        "title": title[:120],
+        "author": "Arquivo local",
+        "duration_sec": round(duration_sec, 2),
+        "thumbnail": "",
+        "source_type": "file",
+    }
+
+
 def acquire_song_audio(
     source: str,
     start_sec: float = 0.0,
@@ -152,11 +313,7 @@ def acquire_song_audio(
     stop_event: Optional[threading.Event] = None,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> Tuple[np.ndarray, int, str]:
-    """
-    Load audio from a local audio/video file or a web video/audio URL,
-    trimmed to [start_sec, start_sec + duration_sec] at 44.1 kHz stereo float32.
-    Caches extracted clips in .song_cache/ so switching voices is instant.
-    """
+    """Load audio from a local file/dir or URL, trimmed to [start_sec, start_sec + duration_sec] at 44.1 kHz stereo."""
     src = (source or "").strip().strip('"')
     if not src:
         raise ValueError("Selecione um arquivo ou cole um link de vídeo/áudio.")
@@ -200,9 +357,18 @@ def acquire_song_audio(
                 on_status("Baixando link...")
             ytdlp = _find_tool("yt-dlp")
             if ytdlp:
+                ffmpeg_dir = os.path.dirname(ffmpeg)
+                common_ytdlp = [
+                    ytdlp,
+                    "--ignore-config",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--ffmpeg-location",
+                    ffmpeg_dir,
+                ]
                 if not _is_spotify_url(src):
                     try:
-                        t_proc = _run_subprocess_hidden([ytdlp, "--no-playlist", "--get-title", dl_target], timeout=20)
+                        t_proc = _run_subprocess_hidden([*common_ytdlp, "--get-title", dl_target], timeout=20)
                         if t_proc.returncode == 0 and t_proc.stdout.strip():
                             title = t_proc.stdout.strip().splitlines()[0][:80]
                     except Exception:
@@ -213,8 +379,9 @@ def acquire_song_audio(
 
                 dl_template = os.path.join(tmpdir, "dl.%(ext)s")
                 dl_cmd = [
-                    ytdlp,
-                    "--no-playlist",
+                    *common_ytdlp,
+                    "-f",
+                    "bestaudio/best",
                     "-x",
                     "--audio-format",
                     "wav",
@@ -230,20 +397,44 @@ def acquire_song_audio(
                     for fn in os.listdir(tmpdir)
                     if fn.startswith("dl.") and os.path.isfile(os.path.join(tmpdir, fn))
                 ]
+                if (proc.returncode != 0 or not dl_files) and _find_tool("node"):
+                    dl_cmd_js = [
+                        *common_ytdlp,
+                        "--js-runtimes",
+                        "node",
+                        "--remote-components",
+                        "ejs:github",
+                        "-f",
+                        "bestaudio/best",
+                        "-x",
+                        "--audio-format",
+                        "wav",
+                        "--audio-quality",
+                        "0",
+                        "-o",
+                        dl_template,
+                        dl_target,
+                    ]
+                    proc = _run_subprocess_hidden(dl_cmd_js, timeout=120)
+                    dl_files = [
+                        os.path.join(tmpdir, fn)
+                        for fn in os.listdir(tmpdir)
+                        if fn.startswith("dl.") and os.path.isfile(os.path.join(tmpdir, fn))
+                    ]
                 if proc.returncode == 0 and dl_files:
                     raw_input_path = dl_files[0]
-                elif not _is_spotify_url(src):
-                    # Fallback to direct HTTP download for direct .mp3/.wav/.mp4 links
+                elif not _is_spotify_url(src) and not _is_streaming_page_url(src):
                     direct_path = os.path.join(tmpdir, "direct_media")
                     try:
                         asyncio.run(_download_direct_url(src, direct_path))
                         raw_input_path = direct_path
                     except Exception:
-                        err_msg = (proc.stderr or proc.stdout or "Falha ao baixar áudio do link.").strip()
-                        raise RuntimeError(f"Erro yt-dlp: {err_msg[:120]}")
+                        err_msg = _extract_error_line(proc.stderr or proc.stdout, "Falha ao baixar áudio do link.")
+                        raise RuntimeError(f"Erro yt-dlp: {err_msg}")
                 else:
-                    err_msg = (proc.stderr or proc.stdout or "Falha ao baixar faixa do Spotify.").strip()
-                    raise RuntimeError(f"Erro Spotify/yt-dlp: {err_msg[:120]}")
+                    err_msg = _extract_error_line(proc.stderr or proc.stdout, "Falha ao baixar áudio do link.")
+                    prefix = "Erro Spotify/yt-dlp" if _is_spotify_url(src) else "Erro yt-dlp"
+                    raise RuntimeError(f"{prefix}: {err_msg}")
             else:
                 if _is_spotify_url(src):
                     raise RuntimeError("yt-dlp é necessário para baixar links do Spotify.")
@@ -268,7 +459,7 @@ def acquire_song_audio(
             on_status("Extraindo áudio...")
 
         out_wav = os.path.join(tmpdir, "trimmed.wav")
-        ff_cmd = [ffmpeg, "-y"]
+        ff_cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         if start_s > 0.0:
             ff_cmd.extend(["-ss", f"{start_s:.3f}"])
         ff_cmd.extend(["-i", raw_input_path])
@@ -278,8 +469,8 @@ def acquire_song_audio(
 
         ff_proc = _run_subprocess_hidden(ff_cmd, timeout=90)
         if ff_proc.returncode != 0 or not os.path.isfile(out_wav):
-            err = (ff_proc.stderr or "Erro ao converter áudio com ffmpeg.").strip()
-            raise RuntimeError(f"ffmpeg: {err[:120]}")
+            err = _extract_error_line(ff_proc.stderr or ff_proc.stdout, "Erro ao converter áudio com ffmpeg.")
+            raise RuntimeError(f"ffmpeg: {err}")
 
         data, sr = sf.read(out_wav, dtype="float32")
         arr = np.asarray(data, dtype=np.float32)
@@ -299,109 +490,425 @@ def acquire_song_audio(
 
 
 # =============================================================================
-# STAGE 2: PURE-NUMPY STFT VOCAL / INSTRUMENTAL SEPARATION
+# STAGE 2: DEMUCS NEURAL VOCAL / INSTRUMENTAL SEPARATION (htdemucs)
 # =============================================================================
-def _stft_1d(x: np.ndarray, n_fft: int = 2048, hop: int = 512, win: np.ndarray = None) -> np.ndarray:
-    if win is None:
-        win = np.hanning(n_fft).astype(np.float32)
-    pad = n_fft // 2
-    xp = np.pad(x, (pad, pad), mode="reflect")
-    n_frames = 1 + max(0, (len(xp) - n_fft) // hop)
-    need_len = (n_frames - 1) * hop + n_fft
-    if len(xp) < need_len:
-        xp = np.pad(xp, (0, need_len - len(xp)))
-    idx = np.arange(n_fft)[None, :] + (np.arange(n_frames) * hop)[:, None]
-    frames = xp[idx] * win[None, :]
-    return np.fft.rfft(frames, axis=1)
+def _prune_stems_cache(max_entries: int = STEMS_CACHE_MAX_ENTRIES) -> None:
+    try:
+        if not os.path.isdir(STEMS_CACHE_DIR):
+            return
+        dirs = [
+            os.path.join(STEMS_CACHE_DIR, d)
+            for d in os.listdir(STEMS_CACHE_DIR)
+            if os.path.isdir(os.path.join(STEMS_CACHE_DIR, d))
+        ]
+        if len(dirs) <= max_entries:
+            return
+        dirs.sort(key=lambda p: os.path.getmtime(p))
+        for old_dir in dirs[: len(dirs) - max_entries]:
+            shutil.rmtree(old_dir, ignore_errors=True)
+    except Exception:
+        pass
 
 
-def _istft_1d(spec: np.ndarray, orig_len: int, n_fft: int = 2048, hop: int = 512, win: np.ndarray = None) -> np.ndarray:
-    if win is None:
-        win = np.hanning(n_fft).astype(np.float32)
-    frames = np.fft.irfft(spec, n=n_fft, axis=1).astype(np.float32)
-    n_frames = frames.shape[0]
-    out_len = (n_frames - 1) * hop + n_fft
-    out = np.zeros(out_len, dtype=np.float32)
-    norm = np.zeros(out_len, dtype=np.float32)
-    w2 = win * win
-    for i in range(n_frames):
-        pos = i * hop
-        out[pos : pos + n_fft] += frames[i] * win
-        norm[pos : pos + n_fft] += w2
-    norm = np.maximum(norm, 1e-6)
-    out /= norm
-    pad = n_fft // 2
-    return out[pad : pad + orig_len].astype(np.float32)
-
-
-def separate_vocals_instrumental(stereo: np.ndarray, sr: int) -> Tuple[np.ndarray, np.ndarray]:
+def separate_vocals_demucs(
+    stereo: np.ndarray,
+    sr: int,
+    cache_key: str = "",
+    stop_event: Optional[threading.Event] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Separate center-panned lead vocals from stereo instrumental accompaniment
-    using a smoothed Wiener Mid/Side STFT spectral mask + vocal frequency shaping.
+    Separate lead vocals and instrumental accompaniment using Demucs (htdemucs --two-stems=vocals).
+    Caches separated stems in models/stems_cache/<sha256[:16]>/ (pruned to 20 entries).
     Returns: (vocal_mono (N,), inst_stereo (N, 2)).
     """
     arr = np.asarray(stereo, dtype=np.float32)
     if arr.ndim == 1:
         arr = np.stack([arr, arr], axis=1)
+    elif arr.ndim == 2 and arr.shape[1] == 1:
+        arr = np.repeat(arr, 2, axis=1)
+    elif arr.ndim == 2 and arr.shape[1] > 2:
+        arr = arr[:, :2]
     n = arr.shape[0]
     if n == 0:
         return np.zeros(0, dtype=np.float32), np.zeros((0, 2), dtype=np.float32)
 
-    L = arr[:, 0]
-    R = arr[:, 1]
-    n_fft = 2048
-    hop = 512
-    win = np.hanning(n_fft).astype(np.float32)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    if not cache_key:
+        h = hashlib.sha256()
+        h.update(b"htdemucs|")
+        h.update(str(int(sr)).encode("utf-8"))
+        h.update(arr.tobytes())
+        cache_key = h.hexdigest()[:16]
+    else:
+        cache_key = hashlib.sha256(f"htdemucs|{cache_key}".encode("utf-8")).hexdigest()[:16]
 
-    # Smooth vocal passband envelope (suppresses sub-bass & extreme highs)
-    freq_env = np.ones_like(freqs, dtype=np.float32)
-    freq_env[freqs < 85.0] = 0.0
-    lo_mask = (freqs >= 85.0) & (freqs < 150.0)
-    freq_env[lo_mask] = (freqs[lo_mask] - 85.0) / 65.0
-    hi_mask = (freqs > 6500.0) & (freqs <= 9500.0)
-    freq_env[hi_mask] = 1.0 - 0.85 * ((freqs[hi_mask] - 6500.0) / 3000.0)
-    freq_env[freqs > 9500.0] = 0.15
+    os.makedirs(STEMS_CACHE_DIR, exist_ok=True)
+    stem_dir = os.path.join(STEMS_CACHE_DIR, cache_key)
+    cached_v = os.path.join(stem_dir, "vocals.wav")
+    cached_i = os.path.join(stem_dir, "no_vocals.wav")
 
-    # If mono or near-mono input, extract bandpass vocal & keep subtle residual instrumental
-    if float(np.mean(np.abs(L - R))) < 1e-4:
-        spec = _stft_1d(L, n_fft, hop, win)
-        v_spec = spec * freq_env[None, :]
-        vocal = _istft_1d(v_spec, n, n_fft, hop, win)
-        residual = (L - vocal) * 0.25
-        inst = np.stack([residual, residual], axis=1).astype(np.float32)
-        return vocal, inst
+    if os.path.isfile(cached_v) and os.path.isfile(cached_i):
+        if on_status:
+            on_status("Usando separação Demucs em cache...")
+        try:
+            os.utime(stem_dir, None)
+        except Exception:
+            pass
+        v_data, v_sr = sf.read(cached_v, dtype="float32")
+        i_data, i_sr = sf.read(cached_i, dtype="float32")
+        v_mono = resample_audio(v_data, int(v_sr), int(sr), 1)[:, 0]
+        inst_st = resample_audio(i_data, int(i_sr), int(sr), 2)
+        return _match_len_1d(v_mono, n), _match_len_2d(inst_st, n)
 
-    spec_l = _stft_1d(L, n_fft, hop, win)
-    spec_r = _stft_1d(R, n_fft, hop, win)
+    if not os.path.isfile(VOICESTUDIO_PYTHON):
+        raise RuntimeError("Python GPU (voicestudio_backend/.venv) não encontrado para executar Demucs.")
 
-    mid = 0.5 * (spec_l + spec_r)
-    side = 0.5 * (spec_l - spec_r)
+    if stop_event and stop_event.is_set():
+        return np.zeros(0, dtype=np.float32), np.zeros((0, 2), dtype=np.float32)
 
-    p_mid = np.abs(mid) ** 2
-    p_side = np.abs(side) ** 2
-    mask = p_mid / (p_mid + 2.2 * p_side + 1e-10)
-    mask = mask * freq_env[None, :]
+    if on_status:
+        on_status("Separando vocal e instrumental (Demucs GPU)...")
 
-    # Gentle 3-frame temporal smoothing to avoid musical-noise chirp
-    if mask.shape[0] >= 3:
-        smoothed = mask.copy()
-        smoothed[1:-1] = 0.25 * mask[:-2] + 0.5 * mask[1:-1] + 0.25 * mask[2:]
-        mask = smoothed
+    with tempfile.TemporaryDirectory(prefix="song_demucs_") as tmpdir:
+        in_wav = os.path.join(tmpdir, "input.wav")
+        out_dir = os.path.join(tmpdir, "out")
+        sf.write(in_wav, np.clip(arr, -1.0, 1.0), int(sr), subtype="PCM_16", format="WAV")
 
-    v_spec = mid * mask
-    inst_l_spec = spec_l - v_spec
-    inst_r_spec = spec_r - v_spec
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        cmd = [
+            VOICESTUDIO_PYTHON,
+            "-m",
+            "demucs",
+            "-n",
+            "htdemucs",
+            "--two-stems=vocals",
+            "-o",
+            out_dir,
+            in_wav,
+        ]
+        proc = _run_subprocess_hidden(cmd, timeout=300, env=env)
+        if proc.returncode != 0:
+            err = _extract_error_line(proc.stderr or proc.stdout, "Falha ao separar faixas com Demucs.")
+            raise RuntimeError(f"Demucs: {err}")
 
-    vocal_mono = _istft_1d(v_spec, n, n_fft, hop, win)
-    inst_l = _istft_1d(inst_l_spec, n, n_fft, hop, win)
-    inst_r = _istft_1d(inst_r_spec, n, n_fft, hop, win)
-    inst_stereo = np.stack([inst_l, inst_r], axis=1).astype(np.float32)
-    return vocal_mono, inst_stereo
+        vocals_path = os.path.join(out_dir, "htdemucs", "input", "vocals.wav")
+        inst_path = os.path.join(out_dir, "htdemucs", "input", "no_vocals.wav")
+        if not (os.path.isfile(vocals_path) and os.path.isfile(inst_path)):
+            raise RuntimeError("Demucs não gerou os arquivos vocals.wav / no_vocals.wav.")
+
+        v_data, v_sr = sf.read(vocals_path, dtype="float32")
+        i_data, i_sr = sf.read(inst_path, dtype="float32")
+        v_mono = _match_len_1d(resample_audio(v_data, int(v_sr), int(sr), 1)[:, 0], n)
+        inst_st = _match_len_2d(resample_audio(i_data, int(i_sr), int(sr), 2), n)
+
+        try:
+            os.makedirs(stem_dir, exist_ok=True)
+            sf.write(cached_v, v_mono, int(sr), subtype="PCM_16", format="WAV")
+            sf.write(cached_i, inst_st, int(sr), subtype="PCM_16", format="WAV")
+            _prune_stems_cache(STEMS_CACHE_MAX_ENTRIES)
+        except Exception:
+            pass
+
+        return v_mono, inst_st
+
+
+def _match_len_1d(arr: np.ndarray, target_len: int) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim > 1:
+        a = np.mean(a, axis=1)
+    if len(a) > target_len:
+        return a[:target_len].astype(np.float32)
+    if len(a) < target_len:
+        return np.pad(a, (0, target_len - len(a))).astype(np.float32)
+    return a.astype(np.float32)
+
+
+def _match_len_2d(arr: np.ndarray, target_len: int) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim == 1:
+        a = np.stack([a, a], axis=1)
+    elif a.ndim == 2 and a.shape[1] == 1:
+        a = np.repeat(a, 2, axis=1)
+    elif a.ndim == 2 and a.shape[1] > 2:
+        a = a[:, :2]
+    if len(a) > target_len:
+        return a[:target_len].astype(np.float32)
+    if len(a) < target_len:
+        return np.pad(a, ((0, target_len - len(a)), (0, 0))).astype(np.float32)
+    return a.astype(np.float32)
+
+
+def _highpass_80(audio_mono: np.ndarray, sr: int) -> np.ndarray:
+    """Gentle 1-pole DC/rumble high-pass (~80 Hz) without requiring ffmpeg."""
+    a = np.asarray(audio_mono, dtype=np.float32)
+    if len(a) < 8 or sr <= 0:
+        return a
+    a = a - float(np.mean(a))
+    # Simple moving-average subtraction proxy for ultra-low rumble removal (~80 Hz)
+    win = max(3, int(round(sr / 80.0)))
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    low = np.convolve(a, kernel, mode="same")
+    return (a - low).astype(np.float32)
+
+
+def _prepare_seedvc_reference(target_path: str, sr: int = 44100, max_sec: float = 12.0) -> np.ndarray:
+    """
+    Prepare reference voice audio for Seed-VC:
+    mono 44.1 kHz, rumble removal, trim leading/trailing silence (<-38 dB),
+    cap to the cleanest 12s window, and peak-normalize to 0.72 (-2.8 dB).
+    """
+    data, ref_sr = sf.read(target_path, dtype="float32")
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=1)
+    if int(ref_sr) != int(sr) and len(arr) > 4:
+        arr = resample_audio(arr, int(ref_sr), int(sr), 1)[:, 0]
+    arr = _highpass_80(arr, sr)
+    if len(arr) == 0:
+        return arr
+
+    # Trim leading/trailing silence below -38 dB (~0.0126)
+    thresh = 0.0126
+    active = np.where(np.abs(arr) >= thresh)[0]
+    if len(active) > 0:
+        pad = int(sr * 0.08)
+        lo = max(0, int(active[0]) - pad)
+        hi = min(len(arr), int(active[-1]) + pad)
+        arr = arr[lo:hi]
+
+    # Pick the highest-energy 12s window if longer than max_sec
+    max_len = int(round(sr * max_sec))
+    if len(arr) > max_len and max_len > 0:
+        hop = max(1, int(sr * 0.5))
+        best_start = 0
+        best_energy = -1.0
+        for s in range(0, len(arr) - max_len + 1, hop):
+            seg = arr[s : s + max_len]
+            e = float(np.mean(seg * seg))
+            if e > best_energy:
+                best_energy = e
+                best_start = s
+        arr = arr[best_start : best_start + max_len]
+
+    peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
+    if peak > 1e-5:
+        arr = arr * (0.72 / peak)
+    return np.ascontiguousarray(np.clip(arr, -1.0, 1.0), dtype=np.float32)
+
+
+def _prepare_seedvc_source(vocal_mono: np.ndarray, sr: int) -> np.ndarray:
+    """High-pass 80 Hz and peak-normalize source vocal to 0.80 (-2 dB) before Seed-VC."""
+    arr = _highpass_80(vocal_mono, sr)
+    peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
+    if peak > 1e-5:
+        arr = arr * (0.80 / peak)
+    return np.ascontiguousarray(np.clip(arr, -1.0, 1.0), dtype=np.float32)
+
+
+def _estimate_median_f0(audio_mono: np.ndarray, sr: int) -> float:
+    """Lightweight autocorrelation median F0 estimator (75 Hz - 600 Hz) for octave matching."""
+    a = np.asarray(audio_mono, dtype=np.float32)
+    if len(a) < int(sr * 0.2):
+        return 0.0
+    # Downsample to ~16 kHz for speed
+    target_sr = 16000
+    if int(sr) != target_sr:
+        a = resample_audio(a, int(sr), target_sr, 1)[:, 0]
+    frame = int(target_sr * 0.04)  # 40 ms
+    hop = int(target_sr * 0.02)    # 20 ms
+    min_lag = max(2, int(target_sr / 600.0))
+    max_lag = min(frame - 2, int(target_sr / 75.0))
+    if max_lag <= min_lag:
+        return 0.0
+
+    f0s: List[float] = []
+    # Cap scanned frames to keep CPU cost negligible
+    step_frames = max(1, (len(a) // max(1, hop)) // 250)
+    idx = 0
+    while idx + frame <= len(a):
+        seg = a[idx : idx + frame]
+        idx += hop * step_frames
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        if rms < 0.02:
+            continue
+        seg = seg - float(np.mean(seg))
+        corr = np.correlate(seg, seg, mode="full")[frame - 1 :]
+        if corr[0] <= 1e-6:
+            continue
+        window = corr[min_lag:max_lag]
+        lag_rel = int(np.argmax(window))
+        peak_val = float(window[lag_rel]) / float(corr[0])
+        if peak_val >= 0.42:
+            lag = min_lag + lag_rel
+            f0s.append(float(target_sr) / float(lag))
+
+    if len(f0s) < 5:
+        return 0.0
+    return float(np.median(np.asarray(f0s, dtype=np.float32)))
+
+
+def _estimate_octave_shift(source_mono: np.ndarray, ref_mono: np.ndarray, sr: int) -> int:
+    """Return exact musical octave shift (-12, 0, or +12 st) to keep cover in key."""
+    f0_src = _estimate_median_f0(source_mono, sr)
+    f0_ref = _estimate_median_f0(ref_mono, sr)
+    if f0_src <= 0.0 or f0_ref <= 0.0:
+        return 0
+    diff_st = 12.0 * float(np.log2(f0_ref / f0_src))
+    if diff_st >= 7.0:
+        return 12
+    if diff_st <= -7.0:
+        return -12
+    return 0
+
+
+def _polish_vocal(audio_mono: np.ndarray, sr: int) -> np.ndarray:
+    """Transparent studio vocal polish: high-pass 85 Hz, gentle compression, soft peak limiter."""
+    ffmpeg = _find_tool("ffmpeg")
+    if not ffmpeg or len(audio_mono) < int(sr * 0.2):
+        return np.clip(audio_mono, -1.0, 1.0).astype(np.float32)
+
+    with tempfile.TemporaryDirectory(prefix="song_pol_") as tmpdir:
+        in_wav = os.path.join(tmpdir, "in.wav")
+        out_wav = os.path.join(tmpdir, "out.wav")
+        sf.write(in_wav, np.clip(audio_mono, -1.0, 1.0), int(sr), subtype="PCM_16", format="WAV")
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            in_wav,
+            "-af",
+            "highpass=f=85,acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150,alimiter=limit=0.92:level=false",
+            out_wav,
+        ]
+        proc = _run_subprocess_hidden(cmd, timeout=45)
+        if proc.returncode == 0 and os.path.isfile(out_wav):
+            data, out_sr = sf.read(out_wav, dtype="float32")
+            out_arr = np.asarray(data, dtype=np.float32)
+            if out_arr.ndim > 1:
+                out_arr = np.mean(out_arr, axis=1)
+            if int(out_sr) != int(sr):
+                out_arr = resample_audio(out_arr, int(out_sr), int(sr), 1)[:, 0]
+            return np.clip(out_arr, -1.0, 1.0).astype(np.float32)
+    return np.clip(audio_mono, -1.0, 1.0).astype(np.float32)
 
 
 # =============================================================================
-# STAGE 3A: NEURAL SINGING VOICE COVER (ELEVENLABS SPEECH-TO-SPEECH)
+# STAGE 3A: FREE LOCAL NEURAL SINGING VOICE COVER (SEED-VC GPU)
+# =============================================================================
+def convert_vocal_seed_vc(
+    vocal_mono: np.ndarray,
+    sr: int,
+    target_voice_wav: str,
+    diffusion_steps: int = 25,
+    auto_f0_adjust: bool = True,
+    pitch_semitones: int = 0,
+    stop_event: Optional[threading.Event] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Tuple[np.ndarray, int]:
+    """Convert separated lead vocals to target_voice_wav using Plachtaa/seed-vc in singing mode."""
+    if not os.path.isfile(VOICESTUDIO_PYTHON):
+        raise RuntimeError("Python GPU (voicestudio_backend/.venv) não encontrado para executar Seed-VC.")
+    if not os.path.isfile(SEED_VC_INFERENCE):
+        raise RuntimeError("Seed-VC não encontrado em seed_vc_backend/inference.py.")
+    target_path = resolve_target_voice_path(target_voice_wav)
+    if not target_path or not os.path.isfile(target_path):
+        raise ValueError("Selecione uma voz clonada válida (importe um áudio na aba Vozes Clonadas).")
+
+    v_arr = np.asarray(vocal_mono, dtype=np.float32)
+    if v_arr.ndim > 1:
+        v_arr = np.mean(v_arr, axis=1)
+    target_len = len(v_arr)
+    if target_len == 0:
+        return np.zeros(0, dtype=np.float32), int(sr)
+
+    if stop_event and stop_event.is_set():
+        return np.zeros(0, dtype=np.float32), int(sr)
+
+    steps = max(5, min(60, int(diffusion_steps or 25)))
+    manual_semi = int(round(float(pitch_semitones or 0)))
+
+    with tempfile.TemporaryDirectory(prefix="song_seedvc_") as tmpdir:
+        src_clean = _prepare_seedvc_source(v_arr, int(sr))
+        ref_clean = _prepare_seedvc_reference(target_path, sr=int(sr), max_sec=12.0)
+        if len(ref_clean) < int(sr * 0.3):
+            raise ValueError("A amostra de voz clonada está muito curta ou silenciosa.")
+
+        octave_shift = _estimate_octave_shift(src_clean, ref_clean, int(sr)) if auto_f0_adjust else 0
+        total_semi = max(-24, min(24, manual_semi + octave_shift))
+
+        if on_status:
+            oct_note = f", oitava {octave_shift:+d} st" if octave_shift != 0 else ""
+            on_status(f"Convertendo vocal com Seed-VC ({steps} passos{oct_note})...")
+
+        src_wav = os.path.join(tmpdir, "source_vocal.wav")
+        ref_wav = os.path.join(tmpdir, "ref_clean.wav")
+        out_dir = os.path.join(tmpdir, "out")
+        os.makedirs(out_dir, exist_ok=True)
+        sf.write(src_wav, src_clean, int(sr), subtype="PCM_16", format="WAV")
+        sf.write(ref_wav, ref_clean, int(sr), subtype="PCM_16", format="WAV")
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        cmd = [
+            VOICESTUDIO_PYTHON,
+            SEED_VC_INFERENCE,
+            "--source",
+            src_wav,
+            "--target",
+            ref_wav,
+            "--output",
+            out_dir,
+            "--diffusion-steps",
+            str(steps),
+            "--inference-cfg-rate",
+            "0.6",
+            "--f0-condition",
+            "True",
+            "--auto-f0-adjust",
+            "False",
+            "--semi-tone-shift",
+            str(total_semi),
+            "--fp16",
+            "False",
+        ]
+        proc = _run_subprocess_hidden(cmd, timeout=900, cwd=SEED_VC_DIR, env=env)
+        if proc.returncode != 0:
+            err = _extract_error_line(proc.stderr or proc.stdout, "Falha ao executar Seed-VC.")
+            raise RuntimeError(f"Seed-VC: {err}")
+
+        out_files = sorted(
+            os.path.join(out_dir, fn)
+            for fn in os.listdir(out_dir)
+            if fn.lower().endswith(".wav") and os.path.isfile(os.path.join(out_dir, fn))
+        )
+        if not out_files:
+            raise RuntimeError("Seed-VC não gerou nenhum arquivo WAV de saída.")
+
+        dec, dec_sr = sf.read(out_files[0], dtype="float32")
+        dec_mono = _match_len_1d(resample_audio(dec, int(dec_sr), int(sr), 1)[:, 0], target_len)
+
+    if on_status:
+        on_status("Polindo vocal...")
+    polished = _match_len_1d(_polish_vocal(dec_mono, int(sr)), target_len)
+
+    # Headroom-safe RMS match (zero hard clipping)
+    orig_rms = float(np.sqrt(np.mean(v_arr ** 2)))
+    conv_rms = float(np.sqrt(np.mean(polished ** 2)))
+    conv_peak = float(np.max(np.abs(polished))) if len(polished) else 0.0
+    if conv_rms > 1e-5 and orig_rms > 1e-5 and conv_peak > 1e-5:
+        desired_gain = max(0.4, min(3.0, orig_rms / conv_rms))
+        safe_gain = min(desired_gain, 0.88 / conv_peak)
+        polished = (polished * safe_gain).astype(np.float32)
+
+    return polished.astype(np.float32), int(sr)
+
+
+# =============================================================================
+# STAGE 3B: NEURAL SINGING VOICE COVER (ELEVENLABS SPEECH-TO-SPEECH)
 # =============================================================================
 async def _post_elevenlabs_sts(
     wav_bytes: bytes,
@@ -495,15 +1002,8 @@ def convert_vocal_elevenlabs_sts(
 
         mp3_bytes = asyncio.run(_post_elevenlabs_sts(buf.getvalue(), api_key, voice_id))
         dec, dec_sr = decode_audio_bytes(mp3_bytes)
-        dec_mono = resample_audio(dec, dec_sr, sr, 1)[:, 0]
-
-        # Match chunk duration closely
-        target_len = e_idx - s_idx
-        if len(dec_mono) > target_len:
-            dec_mono = dec_mono[:target_len]
-        elif len(dec_mono) < target_len:
-            dec_mono = np.pad(dec_mono, (0, target_len - len(dec_mono)))
-        out_parts.append(dec_mono.astype(np.float32))
+        dec_mono = _match_len_1d(resample_audio(dec, dec_sr, sr, 1)[:, 0], e_idx - s_idx)
+        out_parts.append(dec_mono)
 
     if len(out_parts) == 1:
         converted = out_parts[0]
@@ -519,12 +1019,8 @@ def convert_vocal_elevenlabs_sts(
             else:
                 converted = np.concatenate([converted, nxt])
 
-    if len(converted) > len(vocal_mono):
-        converted = converted[: len(vocal_mono)]
-    elif len(converted) < len(vocal_mono):
-        converted = np.pad(converted, (0, len(vocal_mono) - len(converted)))
+    converted = _match_len_1d(converted, len(vocal_mono))
 
-    # RMS-match converted vocal loudness to original vocal
     orig_rms = float(np.sqrt(np.mean(vocal_mono ** 2)))
     conv_rms = float(np.sqrt(np.mean(converted ** 2)))
     if conv_rms > 1e-5 and orig_rms > 1e-5:
@@ -535,253 +1031,14 @@ def convert_vocal_elevenlabs_sts(
 
 
 # =============================================================================
-# STAGE 3B: FREE MELODY-MATCHED TTS SINGING (EDGE / KOKORO / OFFLINE / ETC.)
-# =============================================================================
-def extract_pitch_contour(audio_mono: np.ndarray, sr: int, hop_ms: float = 20.0) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Estimate fundamental frequency F0 (Hz) over time using autocorrelation.
-    Returns: (f0_hz (n_frames,), voiced_mask (n_frames,)).
-    """
-    x = np.asarray(audio_mono, dtype=np.float32)
-    win_len = max(256, int(round(sr * 0.040)))
-    hop = max(64, int(round(sr * (hop_ms / 1000.0))))
-    if len(x) < win_len:
-        return np.zeros(1, dtype=np.float32), np.zeros(1, dtype=bool)
-
-    min_lag = max(2, int(sr / 650.0))
-    max_lag = min(win_len - 2, int(sr / 80.0))
-    hann = np.hanning(win_len).astype(np.float32)
-
-    n_frames = 1 + (len(x) - win_len) // hop
-    f0 = np.zeros(n_frames, dtype=np.float32)
-    voiced = np.zeros(n_frames, dtype=bool)
-
-    rms_all = np.sqrt(np.mean(np.lib.stride_tricks.sliding_window_view(x, win_len)[::hop] ** 2, axis=1))
-    energy_thresh = max(0.008, float(np.max(rms_all)) * 0.08)
-
-    for i in range(n_frames):
-        s = i * hop
-        frame = x[s : s + win_len]
-        rms = float(np.sqrt(np.mean(frame * frame)))
-        if rms < energy_thresh:
-            continue
-        fw = (frame - np.mean(frame)) * hann
-        ac = np.correlate(fw, fw, mode="full")[win_len - 1 :]
-        if ac[0] <= 1e-8:
-            continue
-        ac_norm = ac / ac[0]
-        seg = ac_norm[min_lag : max_lag + 1]
-        if len(seg) == 0:
-            continue
-        best_rel = int(np.argmax(seg))
-        if seg[best_rel] >= 0.32:
-            lag = min_lag + best_rel
-            f0[i] = float(sr) / float(lag)
-            voiced[i] = True
-
-    # 5-frame median filter on voiced frequencies to suppress octave jumps
-    if np.any(voiced):
-        smoothed = f0.copy()
-        for i in range(n_frames):
-            if not voiced[i]:
-                continue
-            lo = max(0, i - 2)
-            hi = min(n_frames, i + 3)
-            vals = f0[lo:hi][voiced[lo:hi]]
-            if len(vals) > 0:
-                smoothed[i] = float(np.median(vals))
-        f0 = smoothed
-
-    return f0, voiced
-
-
-def _time_stretch_ola(audio: np.ndarray, target_len: int, sr: int) -> np.ndarray:
-    if len(audio) == 0 or target_len <= 0:
-        return np.zeros(max(0, target_len), dtype=np.float32)
-    if abs(len(audio) - target_len) <= 64:
-        return np.interp(np.linspace(0, len(audio) - 1, target_len), np.arange(len(audio)), audio).astype(np.float32)
-
-    win_len = max(256, int(sr * 0.040))
-    hop_out = win_len // 4
-    ratio = len(audio) / float(target_len)
-    hop_in = hop_out * ratio
-    win = np.hanning(win_len).astype(np.float32)
-
-    out = np.zeros(target_len + win_len, dtype=np.float32)
-    norm = np.zeros(target_len + win_len, dtype=np.float32)
-    in_pos = 0.0
-    out_pos = 0
-    while out_pos < target_len and int(in_pos) + win_len < len(audio):
-        ip = int(round(in_pos))
-        grain = audio[ip : ip + win_len] * win
-        out[out_pos : out_pos + win_len] += grain
-        norm[out_pos : out_pos + win_len] += win
-        in_pos += hop_in
-        out_pos += hop_out
-
-    norm = np.maximum(norm, 1e-6)
-    res = (out / norm)[:target_len].astype(np.float32)
-    return res
-
-
-def apply_melody_to_tts_vocal(
-    tts_mono: np.ndarray,
-    tts_sr: int,
-    target_f0: np.ndarray,
-    target_voiced: np.ndarray,
-    target_len: int,
-    sr: int,
-    song_vocal_mono: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """Stretch & pitch-contour-shift TTS speech onto the extracted singing melody."""
-    tts = resample_audio(tts_mono, tts_sr, sr, 1)[:, 0]
-    if len(tts) == 0 or target_len <= 0:
-        return np.zeros(max(0, target_len), dtype=np.float32)
-
-    # Trim leading/trailing silence from TTS
-    nz = np.where(np.abs(tts) > 0.01)[0]
-    if len(nz) > 16:
-        tts = tts[nz[0] : nz[-1] + 1]
-
-    # Estimate TTS base median pitch
-    tts_f0, tts_v = extract_pitch_contour(tts, sr, hop_ms=20.0)
-    f0_base = float(np.median(tts_f0[tts_v])) if np.any(tts_v) else 155.0
-
-    # Align TTS span to the active singing region of the song
-    hop_samples = max(64, int(round(sr * 0.020)))
-    v_idx = np.where(target_voiced)[0]
-    if len(v_idx) > 0:
-        span_start = max(0, int(v_idx[0] * hop_samples))
-        span_end = min(target_len, int((v_idx[-1] + 2) * hop_samples))
-    else:
-        span_start, span_end = 0, target_len
-    span_len = max(int(sr * 0.3), span_end - span_start)
-
-    stretched = _time_stretch_ola(tts, span_len, sr)
-    aligned = np.zeros(target_len, dtype=np.float32)
-    copy_len = min(span_len, target_len - span_start)
-    aligned[span_start : span_start + copy_len] = stretched[:copy_len]
-
-    # Frame-by-frame pitch shifting along the song's F0 contour
-    win_len = max(256, int(round(sr * 0.032)))
-    hop = win_len // 4
-    win = np.hanning(win_len).astype(np.float32)
-    out = np.zeros(target_len + win_len, dtype=np.float32)
-    norm = np.zeros(target_len + win_len, dtype=np.float32)
-
-    for pos in range(0, max(1, target_len - win_len), hop):
-        f_idx = min(len(target_f0) - 1, pos // hop_samples)
-        if target_voiced[f_idx] and target_f0[f_idx] > 0:
-            ratio = float(np.clip(target_f0[f_idx] / f0_base, 0.55, 1.85))
-        else:
-            ratio = 1.0
-
-        src_len = max(32, min(target_len - pos, int(round(win_len * ratio))))
-        seg = aligned[pos : pos + src_len]
-        if len(seg) < 8:
-            continue
-        shifted = np.interp(np.linspace(0, len(seg) - 1, win_len), np.arange(len(seg)), seg).astype(np.float32)
-        out[pos : pos + win_len] += shifted * win
-        norm[pos : pos + win_len] += win
-
-    norm = np.maximum(norm, 1e-6)
-    res = (out / norm)[:target_len].astype(np.float32)
-
-    # Gently match song vocal pause/phrase envelope
-    if song_vocal_mono is not None and len(song_vocal_mono) == target_len:
-        env_win = max(64, int(sr * 0.04))
-        kernel = np.ones(env_win, dtype=np.float32) / float(env_win)
-        song_env = np.convolve(np.abs(song_vocal_mono), kernel, mode="same")
-        gate = np.clip(song_env / (float(np.percentile(song_env, 75)) + 1e-5), 0.15, 1.25)
-        res = np.clip(res * gate, -1.0, 1.0)
-
-    return res.astype(np.float32)
-
-
-def _auto_transcribe_vocal(vocal_mono: np.ndarray, sr: int) -> str:
-    try:
-        import speech_recognition as sr_lib
-
-        v16 = resample_audio(vocal_mono, sr, 16000, 1)[:, 0]
-        peak = float(np.max(np.abs(v16)))
-        if peak < 0.01:
-            return ""
-        if peak < 0.5:
-            v16 = np.clip(v16 * (0.65 / peak), -1.0, 1.0)
-
-        wav_buf = io.BytesIO()
-        sf.write(wav_buf, v16, 16000, subtype="PCM_16", format="WAV")
-        wav_buf.seek(0)
-
-        flac_buf = io.BytesIO()
-        sf.write(flac_buf, v16, 16000, subtype="PCM_16", format="FLAC")
-        flac_bytes = flac_buf.getvalue()
-
-        rec = sr_lib.Recognizer()
-        with sr_lib.AudioFile(wav_buf) as source:
-            audio_data = rec.record(source)
-        audio_data.get_flac_data = lambda convert_rate=None, convert_width=None: flac_bytes
-        return (rec.recognize_google(audio_data, language="pt-BR") or "").strip()
-    except Exception:
-        return ""
-
-
-def synthesize_melody_tts_cover(
-    vocal_mono: np.ndarray,
-    sr: int,
-    lyrics: str,
-    config: Dict,
-    tts_cache,
-    stop_event: Optional[threading.Event] = None,
-    on_status: Optional[Callable[[str], None]] = None,
-) -> Tuple[np.ndarray, int]:
-    """Synthesize lyrics with any TTS engine and warp them onto the song's vocal melody."""
-    ev = stop_event or threading.Event()
-    text = (lyrics or "").strip()
-    if not text:
-        if on_status:
-            on_status("Transcrevendo letra...")
-        text = _auto_transcribe_vocal(vocal_mono, sr)
-        if not text:
-            text = "la la la la la la la"
-            if on_status:
-                on_status("Sem letra detectada, cantando melodia...")
-
-    if ev.is_set():
-        return np.zeros(0, dtype=np.float32), sr
-
-    if on_status:
-        on_status("Sintetizando voz...")
-    tts_data, tts_sr, _eng, _cached = asyncio.run(
-        synthesize_speech(text, config, tts_cache, ev, use_cache=False)
-    )
-    if ev.is_set() or len(tts_data) == 0:
-        return np.zeros(0, dtype=np.float32), sr
-
-    if on_status:
-        on_status("Aplicando melodia...")
-    f0, voiced = extract_pitch_contour(vocal_mono, sr)
-    tts_mono = tts_data[:, 0] if tts_data.ndim > 1 else tts_data
-    sung = apply_melody_to_tts_vocal(tts_mono, tts_sr, f0, voiced, len(vocal_mono), sr, song_vocal_mono=vocal_mono)
-
-    orig_rms = float(np.sqrt(np.mean(vocal_mono ** 2)))
-    sung_rms = float(np.sqrt(np.mean(sung ** 2)))
-    if sung_rms > 1e-5 and orig_rms > 1e-5:
-        gain = max(0.4, min(3.2, orig_rms / sung_rms))
-        sung = np.clip(sung * gain, -1.0, 1.0)
-
-    return sung.astype(np.float32), sr
-
-
-# =============================================================================
 # STAGE 4: MIXING & SOUNDBOARD EXPORT
 # =============================================================================
 def mix_vocal_and_instrumental(
     ai_vocal: np.ndarray,
     inst_stereo: np.ndarray,
     sr: int,
-    vocal_vol: float = 1.1,
-    inst_vol: float = 0.75,
+    vocal_vol: float = 1.05,
+    inst_vol: float = 0.80,
 ) -> np.ndarray:
     v = np.asarray(ai_vocal, dtype=np.float32)
     if v.ndim > 1:
@@ -789,8 +1046,14 @@ def mix_vocal_and_instrumental(
     inst = np.asarray(inst_stereo, dtype=np.float32)
     if inst.ndim == 1:
         inst = np.stack([inst, inst], axis=1)
+    elif inst.ndim == 2 and inst.shape[1] == 1:
+        inst = np.repeat(inst, 2, axis=1)
+    elif inst.ndim == 2 and inst.shape[1] > 2:
+        inst = inst[:, :2]
 
     n = max(len(v), len(inst))
+    if n == 0:
+        return np.zeros((0, 2), dtype=np.float32)
     if len(v) < n:
         v = np.pad(v, (0, n - len(v)))
     if len(inst) < n:
@@ -800,8 +1063,8 @@ def mix_vocal_and_instrumental(
     mixed = v_stereo + inst[:n] * float(inst_vol)
 
     peak = float(np.max(np.abs(mixed))) if len(mixed) else 0.0
-    if peak > 0.95:
-        mixed = np.tanh(mixed * 1.1) / np.tanh(1.1)
+    if peak > 0.94:
+        mixed = mixed * (0.94 / peak)
     return np.ascontiguousarray(np.clip(mixed, -1.0, 1.0), dtype=np.float32)
 
 
